@@ -4,6 +4,7 @@
   "version": "0.0.0",
   "description": "Local Hardhat node used by the Go blockchain integration tests",
   "devDependencies": {
+    "@openzeppelin/contracts": "5.7.0",
     "hardhat": "^2.22.10"
   }
 }
