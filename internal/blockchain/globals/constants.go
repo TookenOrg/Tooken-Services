@@ -36,6 +36,12 @@ const (
 	// shared IdentityRegistryStorage (shared investor whitelist) is persisted, so
 	// every token deployed via the factory can reuse the same IRS.
 	SharedIdentityRegistryStorageName = "SHARED_IRS"
+
+	// DvP escrow singleton and payment rail roles recorded in blk.contract_role.
+	DvPEscrowName      = "DVP_ESCROW"
+	TookenTreasuryName = "TOOKEN_TREASURY"
+	StablecoinEURCName = "STABLECOIN_EURC"
+	StablecoinUSDCName = "STABLECOIN_USDC"
 )
 
 const (

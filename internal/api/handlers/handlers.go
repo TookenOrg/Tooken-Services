@@ -31,6 +31,7 @@ type trexInitializer interface {
 	ConfigureAuthority(ctx context.Context) (server.TxHashName, error)
 	DeployAndInitTrexFactory(ctx context.Context) error
 	DeployTrexSuite(ctx context.Context) ([]server.ContractDetails, error)
+	DeployDvPEscrow(ctx context.Context, req server.DeployDvPEscrowRequest) (server.ContractDetails, error)
 }
 
 var _ server.ServerInterface = (*Handler)(nil)

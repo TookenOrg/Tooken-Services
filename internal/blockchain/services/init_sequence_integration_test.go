@@ -234,7 +234,52 @@ func TestInitSequenceIntegration(t *testing.T) {
 		}
 	})
 
-	// ---- step 6: a token, on an auto-mining node -------------------------------
+	// ---- step 6: the DvP escrow singleton -------------------------------------
+
+	t.Run("DeployDvPEscrow records its four roles and traces its three transactions", func(t *testing.T) {
+		tokens := newDvPDeployTestTokens(ctx, t)
+		details, err := svc.DeployDvPEscrow(ctx, server.DeployDvPEscrowRequest{
+			EurcAddress:        tokens.eurcAddr.Hex(),
+			UsdcAddress:        tokens.usdcAddr.Hex(),
+			FeeTreasuryAddress: tokens.treasuryAddr.Hex(),
+		})
+		if err != nil {
+			t.Fatalf("DeployDvPEscrow: %v", err)
+		}
+		if !common.IsHexAddress(details.Address) || details.Address == (common.Address{}).Hex() {
+			t.Fatalf("DeployDvPEscrow recorded an unusable address: %q", details.Address)
+		}
+
+		for _, name := range []string{
+			chainglobals.DvPEscrowName,
+			chainglobals.TookenTreasuryName,
+			chainglobals.StablecoinEURCName,
+			chainglobals.StablecoinUSDCName,
+		} {
+			if _, err := database.GetContractRoleByName(ctx, name); err != nil {
+				t.Fatalf("%s must be recorded as a contract role: %v", name, err)
+			}
+		}
+
+		for _, txName := range []string{
+			chainglobals.DvPEscrowName,
+			txNameAllowPaymentTokenEURC,
+			txNameAllowPaymentTokenUSDC,
+		} {
+			var traced int
+			if err := env.DB.QueryRow(
+				`SELECT count(*) FROM blk.eth_transaction WHERE tx_name = $1`,
+				txName,
+			).Scan(&traced); err != nil {
+				t.Fatal(err)
+			}
+			if traced != 1 {
+				t.Fatalf("blk.eth_transaction must hold exactly one %s row, found %d", txName, traced)
+			}
+		}
+	})
+
+	// ---- step 7: a token, on an auto-mining node -------------------------------
 
 	t.Run("CreateToken succeeds on an auto-mining node", func(t *testing.T) {
 		// 🔴 The third stop, and the one that would have survived into production as an

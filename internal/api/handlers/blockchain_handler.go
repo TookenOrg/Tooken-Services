@@ -133,6 +133,46 @@ func (h *Handler) DeployTrexSuiteAsync(gCtx *gin.Context) {
 	})
 }
 
+// DeployDvPEscrowAsync validates the initialization payload synchronously and
+// launches the idempotent TookenDvPEscrow deployment and configuration in the background.
+func (h *Handler) DeployDvPEscrowAsync(gCtx *gin.Context) {
+	if !h.requireTrexInitialization(gCtx) {
+		return
+	}
+
+	var req server.DeployDvPEscrowRequest
+	if err := gCtx.ShouldBindJSON(&req); err != nil {
+		gCtx.JSON(http.StatusBadRequest, server.APIResponse{
+			Message: "Failed to parse request body: " + err.Error(),
+		})
+		return
+	}
+
+	if err := blockchainService.ValidateDeployDvPEscrowInput(req); err != nil {
+		logger.LogWarn("Refused DvP escrow deployment request: %s", err.Error())
+		gCtx.JSON(http.StatusBadRequest, server.APIResponse{
+			Message: err.Error(),
+		})
+		return
+	}
+
+	ctx := context.WithoutCancel(gCtx.Request.Context())
+
+	h.startBackground("deployment of the DvP escrow", func() {
+		logger.LogInfo("🚀 Starting asynchronous deployment of TookenDvPEscrow")
+		details, err := h.trexInitSvc.DeployDvPEscrow(ctx, req)
+		if err != nil {
+			logger.LogError("Failed to deploy TookenDvPEscrow: %v", err)
+			return
+		}
+		logger.LogInfo("🆗 Asynchronous deployment of TookenDvPEscrow completed at %s", details.Address)
+	})
+
+	gCtx.JSON(http.StatusAccepted, server.APIResponse{
+		Message: "The deployment of the DvP escrow has been started asynchronously.",
+	})
+}
+
 func (h *Handler) GetTrexSuiteInfos(gCtx *gin.Context, params server.GetTrexSuiteInfosParams) {
 	gCtx.JSON(http.StatusOK, server.APIResponse{
 		Message: "The Trex Suite information has been retrieved successfully.",

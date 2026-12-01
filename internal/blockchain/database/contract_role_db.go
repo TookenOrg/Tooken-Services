@@ -57,6 +57,27 @@ func GetContractRoleByName(ctx context.Context, contractName string) (contract s
 
 }
 
+// GetContractRoleTxHashByName returns the transaction hash recorded for a singleton
+// contract role. It wraps ErrContractRoleNotFound when the role has not been persisted yet.
+func GetContractRoleTxHashByName(ctx context.Context, contractName string) (string, error) {
+	const query = `
+        SELECT tx_hash
+        FROM blk.contract_role
+        WHERE contract_name = $1
+        ORDER BY created_at DESC NULLS LAST
+        LIMIT 1`
+
+	var txHash string
+	err := globals.DB.QueryRowContext(ctx, query, contractName).Scan(&txHash)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", fmt.Errorf("contract '%s' not found: %w", contractName, ErrContractRoleNotFound)
+	}
+	if err != nil {
+		return "", fmt.Errorf("query failed: %w", err)
+	}
+	return txHash, nil
+}
+
 // InsertContractRole persists a singleton contract address (factory, claim issuer,
 // compliance module, shared IRS, ...) keyed by contractName so it can be resolved
 // later via GetContractRoleByName. Columns are inferred from the SELECT queries

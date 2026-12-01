@@ -1,11 +1,13 @@
 package handlers
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 
@@ -17,8 +19,9 @@ import (
 )
 
 type trexInitSpy struct {
-	mu    sync.Mutex
-	calls []string
+	mu      sync.Mutex
+	calls   []string
+	dvpReqs []server.DeployDvPEscrowRequest
 }
 
 func (s *trexInitSpy) record(call string) {
@@ -58,6 +61,23 @@ func (s *trexInitSpy) DeployTrexSuite(context.Context) ([]server.ContractDetails
 	return nil, nil
 }
 
+func (s *trexInitSpy) DeployDvPEscrow(_ context.Context, req server.DeployDvPEscrowRequest) (server.ContractDetails, error) {
+	s.mu.Lock()
+	s.calls = append(s.calls, "dvp escrow")
+	s.dvpReqs = append(s.dvpReqs, req)
+	s.mu.Unlock()
+	return server.ContractDetails{
+		Name:    "DVP_ESCROW",
+		Address: "0x000000000000000000000000000000000000dEaD",
+	}, nil
+}
+
+func (s *trexInitSpy) recordedDvPRequests() []server.DeployDvPEscrowRequest {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]server.DeployDvPEscrowRequest(nil), s.dvpReqs...)
+}
+
 func newTrexInitTestEngine(t *testing.T) (*gin.Engine, *Handler, *trexInitSpy) {
 	t.Helper()
 
@@ -82,8 +102,11 @@ func trexInitToken(t *testing.T, role string) string {
 	return token
 }
 
-func callTrexInit(engine *gin.Engine, h *Handler, path, token string) *httptest.ResponseRecorder {
-	req := httptest.NewRequest(http.MethodPost, globals.BaseURL+path, nil)
+func callTrexInit(engine *gin.Engine, h *Handler, path, token string, body []byte) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodPost, globals.BaseURL+path, bytes.NewReader(body))
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
@@ -95,6 +118,14 @@ func callTrexInit(engine *gin.Engine, h *Handler, path, token string) *httptest.
 
 func TestTrexInitializationRequiresExplicitEnablement(t *testing.T) {
 	gin.SetMode(gin.TestMode)
+	dvpBody, err := json.Marshal(server.DeployDvPEscrowRequest{
+		EurcAddress:        "0x808456652fdb597867f38412077A9182bf77359F",
+		UsdcAddress:        "0x036CbD53842c5426634e7929541eC2318f3dCF7e",
+		FeeTreasuryAddress: "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	roles := []struct {
 		name  string
 		token string
@@ -109,12 +140,14 @@ func TestTrexInitializationRequiresExplicitEnablement(t *testing.T) {
 		path       string
 		operation  string
 		wantStatus int
+		body       []byte
 	}{
-		{"/trex/init/implementations", "implementations", http.StatusAccepted},
-		{"/trex/init/contract/factory/identity", "identity factory", http.StatusOK},
-		{"/trex/init/authority/configure", "authority", http.StatusOK},
-		{"/trex/init/contract/factory/trexFactory", "TREX factory", http.StatusAccepted},
-		{"/trex/init/suite/deploy", "suite", http.StatusAccepted},
+		{"/trex/init/implementations", "implementations", http.StatusAccepted, nil},
+		{"/trex/init/contract/factory/identity", "identity factory", http.StatusOK, nil},
+		{"/trex/init/authority/configure", "authority", http.StatusOK, nil},
+		{"/trex/init/contract/factory/trexFactory", "TREX factory", http.StatusAccepted, nil},
+		{"/trex/init/suite/deploy", "suite", http.StatusAccepted, nil},
+		{"/trex/init/dvp-escrow", "dvp escrow", http.StatusAccepted, dvpBody},
 	}
 	configurations := []struct {
 		name    string
@@ -149,7 +182,7 @@ func TestTrexInitializationRequiresExplicitEnablement(t *testing.T) {
 			for _, route := range routes {
 				for _, role := range roles {
 					before := len(spy.recorded())
-					response := callTrexInit(engine, h, route.path, role.token)
+					response := callTrexInit(engine, h, route.path, role.token, route.body)
 
 					wantStatus := http.StatusForbidden
 					if role.name == "anonymous" {
@@ -230,7 +263,7 @@ func TestTrexInitializationSettingIsCapturedAtStartup(t *testing.T) {
 				}
 			}
 
-			response := callTrexInit(engine, h, "/trex/init/implementations", token)
+			response := callTrexInit(engine, h, "/trex/init/implementations", token, nil)
 			if response.Code != tc.wantStatus {
 				t.Errorf("status after environment change = %d, want %d", response.Code, tc.wantStatus)
 			}
@@ -247,4 +280,216 @@ func TestNewHandlerSharesBlockchainServiceForTrexInitialization(t *testing.T) {
 	if h.blockchainSvc == nil || h.trexInitSvc != h.blockchainSvc {
 		t.Fatal("TREX initialization must use the shared blockchain service")
 	}
+}
+
+func TestDvPEscrowInitRoute(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	const (
+		validEURC     = "0x808456652fdb597867f38412077A9182bf77359F"
+		validUSDC     = "0x036CbD53842c5426634e7929541eC2318f3dCF7e"
+		validTreasury = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8"
+		validOwner    = "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC"
+		zeroAddr      = "0x0000000000000000000000000000000000000000"
+	)
+
+	validPayload, err := json.Marshal(server.DeployDvPEscrowRequest{
+		EurcAddress:        validEURC,
+		UsdcAddress:        validUSDC,
+		FeeTreasuryAddress: validTreasury,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	userToken := trexInitToken(t, authUtils.RoleUser)
+	managerToken := trexInitToken(t, authUtils.RoleManager)
+	adminToken := trexInitToken(t, authUtils.RoleAdmin)
+
+	t.Run("rejects unauthenticated caller with 401", func(t *testing.T) {
+		t.Setenv("TREX_INIT_ENABLED", "true")
+		engine, h, spy := newTrexInitTestEngine(t)
+
+		res := callTrexInit(engine, h, "/trex/init/dvp-escrow", "", validPayload)
+		if res.Code != http.StatusUnauthorized {
+			t.Fatalf("status = %d, want 401; body = %s", res.Code, res.Body.String())
+		}
+		if len(spy.recorded()) != 0 {
+			t.Fatalf("unexpected spy calls: %v", spy.recorded())
+		}
+	})
+
+	t.Run("rejects USER role with 403 even with invalid body", func(t *testing.T) {
+		t.Setenv("TREX_INIT_ENABLED", "true")
+		engine, h, spy := newTrexInitTestEngine(t)
+
+		res := callTrexInit(engine, h, "/trex/init/dvp-escrow", userToken, []byte(`{not-json`))
+		if res.Code != http.StatusForbidden {
+			t.Fatalf("status = %d, want 403; body = %s", res.Code, res.Body.String())
+		}
+		if len(spy.recorded()) != 0 {
+			t.Fatalf("unexpected spy calls: %v", spy.recorded())
+		}
+	})
+
+	t.Run("rejects staff caller with 403 before body validation when initialization is disabled", func(t *testing.T) {
+		if err := os.Unsetenv("TREX_INIT_ENABLED"); err != nil {
+			t.Fatal(err)
+		}
+		engine, h, spy := newTrexInitTestEngine(t)
+
+		res := callTrexInit(engine, h, "/trex/init/dvp-escrow", managerToken, []byte(`{not-json`))
+		if res.Code != http.StatusForbidden {
+			t.Fatalf("status = %d, want 403; body = %s", res.Code, res.Body.String())
+		}
+		if len(spy.recorded()) != 0 {
+			t.Fatalf("unexpected spy calls: %v", spy.recorded())
+		}
+	})
+
+	t.Run("rejects empty or malformed JSON with 400", func(t *testing.T) {
+		t.Setenv("TREX_INIT_ENABLED", "true")
+		engine, h, spy := newTrexInitTestEngine(t)
+
+		for _, payload := range [][]byte{nil, {}, []byte(`{malformed`)} {
+			res := callTrexInit(engine, h, "/trex/init/dvp-escrow", managerToken, payload)
+			if res.Code != http.StatusBadRequest {
+				t.Fatalf("payload %q: status = %d, want 400; body = %s", string(payload), res.Code, res.Body.String())
+			}
+		}
+		if len(spy.recorded()) != 0 {
+			t.Fatalf("unexpected spy calls: %v", spy.recorded())
+		}
+	})
+
+	t.Run("rejects missing, short, zero, duplicate, or invalid owner addresses synchronously with 400", func(t *testing.T) {
+		t.Setenv("TREX_INIT_ENABLED", "true")
+		engine, h, spy := newTrexInitTestEngine(t)
+
+		invalidOwner := "abc"
+		zeroOwner := zeroAddr
+
+		badRequests := []struct {
+			name string
+			req  server.DeployDvPEscrowRequest
+		}{
+			{
+				name: "empty usdcAddress",
+				req: server.DeployDvPEscrowRequest{
+					EurcAddress:        validEURC,
+					UsdcAddress:        "",
+					FeeTreasuryAddress: validTreasury,
+				},
+			},
+			{
+				name: "short usdcAddress",
+				req: server.DeployDvPEscrowRequest{
+					EurcAddress:        validEURC,
+					UsdcAddress:        "0x123",
+					FeeTreasuryAddress: validTreasury,
+				},
+			},
+			{
+				name: "zero usdcAddress",
+				req: server.DeployDvPEscrowRequest{
+					EurcAddress:        validEURC,
+					UsdcAddress:        zeroAddr,
+					FeeTreasuryAddress: validTreasury,
+				},
+			},
+			{
+				name: "missing eurcAddress",
+				req: server.DeployDvPEscrowRequest{
+					UsdcAddress:        validUSDC,
+					FeeTreasuryAddress: validTreasury,
+				},
+			},
+			{
+				name: "zero feeTreasuryAddress",
+				req: server.DeployDvPEscrowRequest{
+					EurcAddress:        validEURC,
+					UsdcAddress:        validUSDC,
+					FeeTreasuryAddress: zeroAddr,
+				},
+			},
+			{
+				name: "identical eurcAddress and usdcAddress with different casing",
+				req: server.DeployDvPEscrowRequest{
+					EurcAddress:        strings.ToLower(validEURC),
+					UsdcAddress:        validEURC,
+					FeeTreasuryAddress: validTreasury,
+				},
+			},
+			{
+				name: "invalid ownerAddress",
+				req: server.DeployDvPEscrowRequest{
+					EurcAddress:        validEURC,
+					UsdcAddress:        validUSDC,
+					FeeTreasuryAddress: validTreasury,
+					OwnerAddress:       &invalidOwner,
+				},
+			},
+			{
+				name: "zero ownerAddress",
+				req: server.DeployDvPEscrowRequest{
+					EurcAddress:        validEURC,
+					UsdcAddress:        validUSDC,
+					FeeTreasuryAddress: validTreasury,
+					OwnerAddress:       &zeroOwner,
+				},
+			},
+		}
+
+		for _, tc := range badRequests {
+			raw, err := json.Marshal(tc.req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			res := callTrexInit(engine, h, "/trex/init/dvp-escrow", managerToken, raw)
+			if res.Code != http.StatusBadRequest {
+				t.Fatalf("%s: status = %d, want 400; body = %s", tc.name, res.Code, res.Body.String())
+			}
+		}
+
+		if len(spy.recorded()) != 0 {
+			t.Fatalf("invalid requests must not launch background work, got %v", spy.recorded())
+		}
+	})
+
+	t.Run("accepts valid MANAGER and ADMIN payloads with 202 and forwards request to background service", func(t *testing.T) {
+		t.Setenv("TREX_INIT_ENABLED", "true")
+		engine, h, spy := newTrexInitTestEngine(t)
+
+		res := callTrexInit(engine, h, "/trex/init/dvp-escrow", managerToken, validPayload)
+		if res.Code != http.StatusAccepted {
+			t.Fatalf("MANAGER status = %d, want 202; body = %s", res.Code, res.Body.String())
+		}
+
+		owner := validOwner
+		withOwnerPayload, err := json.Marshal(server.DeployDvPEscrowRequest{
+			EurcAddress:        validEURC,
+			UsdcAddress:        validUSDC,
+			FeeTreasuryAddress: validTreasury,
+			OwnerAddress:       &owner,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		resAdmin := callTrexInit(engine, h, "/trex/init/dvp-escrow", adminToken, withOwnerPayload)
+		if resAdmin.Code != http.StatusAccepted {
+			t.Fatalf("ADMIN status = %d, want 202; body = %s", resAdmin.Code, resAdmin.Body.String())
+		}
+
+		gotReqs := spy.recordedDvPRequests()
+		if len(gotReqs) != 2 {
+			t.Fatalf("expected 2 background DeployDvPEscrow calls, got %d", len(gotReqs))
+		}
+		if gotReqs[0].EurcAddress != validEURC || gotReqs[0].UsdcAddress != validUSDC || gotReqs[0].FeeTreasuryAddress != validTreasury || gotReqs[0].OwnerAddress != nil {
+			t.Fatalf("unexpected first background request: %+v", gotReqs[0])
+		}
+		if gotReqs[1].OwnerAddress == nil || *gotReqs[1].OwnerAddress != validOwner {
+			t.Fatalf("unexpected second background request ownerAddress: %+v", gotReqs[1])
+		}
+	})
 }

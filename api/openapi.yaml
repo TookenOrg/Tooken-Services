@@ -2088,6 +2088,55 @@ paths:
               schema:
                 $ref: "#/components/schemas/APIResponse"
 
+  /trex/init/dvp-escrow:
+    post:
+      tags:
+        - Blockchain
+        - initialize
+      summary: Deploy and configure the TookenDvPEscrow singleton
+      description: >-
+        Deploys the platform DvP escrow contract once, allow-lists the EURC and
+        USDC payment tokens, records the four singleton roles (DVP_ESCROW,
+        TOOKEN_TREASURY, STABLECOIN_EURC, STABLECOIN_USDC), and optionally
+        initiates a two-step ownership transfer to a cold wallet or multisig.
+        Input addresses are validated synchronously before returning 202 Accepted;
+        replaying the route with the same configuration is idempotent and sends
+        no duplicate transactions.
+      operationId: deployDvPEscrowAsync
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DeployDvPEscrowRequest"
+      responses:
+        "202":
+          description: Request accepted; deployment and configuration continue in the background.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/APIResponse"
+        "400":
+          description: Malformed JSON body, missing/zero/invalid address, or identical EURC and USDC addresses.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/APIResponse"
+        "401":
+          description: No valid token.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/APIResponse"
+        "403":
+          description: The caller is not MANAGER or ADMIN, or TREX initialization is disabled.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/APIResponse"
+
   /trex/suite:
     get:
       tags:
@@ -2766,6 +2815,34 @@ components:
           type: string
           description: The name/type of the contract
           example: "Identity"
+
+    DeployDvPEscrowRequest:
+      type: object
+      required:
+        - eurcAddress
+        - usdcAddress
+        - feeTreasuryAddress
+      properties:
+        eurcAddress:
+          type: string
+          description: Non-zero ERC-20 / EIP-3009 contract address of EURC to allow-list on the escrow.
+          example: "0x808456652fdb597867f38412077A9182bf77359F"
+        usdcAddress:
+          type: string
+          description: Non-zero ERC-20 / EIP-3009 contract address of USDC to allow-list on the escrow (must differ from eurcAddress).
+          example: "0x036CbD53842c5426634e7929541eC2318f3dCF7e"
+        feeTreasuryAddress:
+          type: string
+          description: Non-zero wallet address receiving platform fees upon settlement or fee-bearing refund.
+          example: "0x70997970C51812dc3A010C7d01b50e0d17dc79C8"
+        ownerAddress:
+          type: string
+          description: >-
+            Optional cold wallet or multisig address to hand administrative
+            ownership over to via two-step transferOwnership after allow-listing
+            EURC and USDC. When omitted or equal to the backend signer, the
+            backend signer retains ownership.
+          example: "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC"
 
     CreateTokenRequest:
       type: object
