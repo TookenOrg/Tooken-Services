@@ -220,7 +220,7 @@ func (f *trexFixture) deploySuiteDecimals(t *testing.T, salt, name, symbol strin
 	t.Helper()
 	f.suiteCounter++
 
-	tokenDetails := buildTokenDetails(f.Deployer, name, symbol, decimals, irs, modules, settings)
+	tokenDetails := buildTokenDetails(f.Deployer, common.Address{}, name, symbol, decimals, irs, modules, settings)
 	claimDetails := defineClaimSuiteDetails(f.ClaimIssuer)
 
 	tx, err := f.Factory.DeployTREXSuite(f.Auth, salt, tokenDetails, claimDetails)

@@ -419,6 +419,13 @@ func TestTookenDvPEscrowIntegration(t *testing.T) {
 	t.Cleanup(cancel)
 
 	sc := newEscrowScene(ctx, t)
+	var snapshotID string
+	if err := sc.fixture.Client.Client().CallContext(ctx, &snapshotID, "evm_snapshot"); err == nil && snapshotID != "" {
+		t.Cleanup(func() {
+			var reverted bool
+			_ = sc.fixture.Client.Client().CallContext(context.Background(), &reverted, "evm_revert", snapshotID)
+		})
+	}
 	tenShares := new(big.Int).Mul(big.NewInt(10), big.NewInt(1e18))
 	oneETH := big.NewInt(1e18)
 
@@ -1136,6 +1143,14 @@ func TestTookenDvPEscrowIntegration(t *testing.T) {
 	})
 
 	t.Run("emergency_reclaim_after_72h_while_still_paused", func(t *testing.T) {
+		var snapID string
+		if err := sc.fixture.Client.Client().CallContext(ctx, &snapID, "evm_snapshot"); err == nil && snapID != "" {
+			t.Cleanup(func() {
+				var reverted bool
+				_ = sc.fixture.Client.Client().CallContext(context.Background(), &reverted, "evm_revert", snapID)
+			})
+		}
+
 		paused, err := sc.escrow.Paused(sc.fixture.Call)
 		failOnErr(t, err, "Paused")
 		if !paused {

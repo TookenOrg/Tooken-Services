@@ -1,6 +1,8 @@
 package services
 
 import (
+	"strings"
+
 	"github.com/TookenOrg/tooken-services/internal/api/server"
 	"github.com/TookenOrg/tooken-services/internal/assets_managements/database"
 	"github.com/shopspring/decimal"
@@ -80,6 +82,7 @@ func toServerRealEstateSummary(dto database.RealEstateDTO) server.RealEstateSumm
 			MgmtFeeRate:            nullDecimalToString(c.MgmtFeeRate),
 			ExitFeeRate:            nullDecimalToString(c.ExitFeeRate),
 			CompartmentRef:         c.CompartmentRef,
+			PayoutWalletAddress:    c.PayoutWalletAddress,
 		}
 	}
 
@@ -146,6 +149,10 @@ func toServerRealEstate(dto database.RealEstateDTO, includeAddress bool) server.
 		}
 	}
 
+	if e.Configuration != nil {
+		e.Configuration.EffectivePayoutWalletAddress = effectivePayoutWallet(dto)
+	}
+
 	if a := dto.Address; a != nil && includeAddress {
 		e.Address = &server.RealEstateAddress{
 			Street:           a.Street,
@@ -180,6 +187,18 @@ func toServerRealEstate(dto database.RealEstateDTO, includeAddress bool) server.
 func intPtr(v int) *int       { return &v }
 func strPtr(v string) *string { return &v }
 func boolPtr(v bool) *bool    { return &v }
+
+// effectivePayoutWallet resolves the payout wallet of an asset: the asset-level
+// override when present, otherwise the default wallet of its issuer.
+func effectivePayoutWallet(dto database.RealEstateDTO) *string {
+	if dto.SharesConfig != nil && dto.SharesConfig.PayoutWalletAddress != nil && strings.TrimSpace(*dto.SharesConfig.PayoutWalletAddress) != "" {
+		return dto.SharesConfig.PayoutWalletAddress
+	}
+	if dto.Issuer != nil && dto.Issuer.WalletAddress != nil && strings.TrimSpace(*dto.Issuer.WalletAddress) != "" {
+		return dto.Issuer.WalletAddress
+	}
+	return nil
+}
 
 // nullDecimalToString emits the exact stored value. Formatting — thousands
 // separators, fixed decimal places — is the client's job; the API's job is not

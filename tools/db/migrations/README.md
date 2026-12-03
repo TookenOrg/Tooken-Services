@@ -155,6 +155,7 @@ state — this is verified (see below).
 | 000029 | `ass.real_estate_shares_config.max_shares_per_investor` — the per-investor cap |
 | 000030 | `iss.issuance_orders.expires_at` renamed `reservation_expires_at`: it is the end of a reservation, and `expires_at` stays free for an order validity (M4) |
 | 000031 | `iss.issuance_order_payments`: `MANUAL` and `ONCHAIN` payment modes, nullable `recorded_by_user_id`, and unique `tx_hash` |
+| 000032 | Base chain catalog, issuer/asset/order payout wallets, `refund_tx_hash`, `blk.wallet_challenge`, and `blk.chain_cursor` |
 
 ## Migrations that refuse rather than guess
 

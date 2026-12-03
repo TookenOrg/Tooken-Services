@@ -4,6 +4,7 @@ package services
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -207,6 +208,11 @@ func TestDvPEscrowDeployIntegration(t *testing.T) {
 	})
 
 	t.Run("identical replay sends zero transactions and keeps roles intact", func(t *testing.T) {
+		// Remove the chain cursor row to verify idempotent replay re-seeds it from DVP_ESCROW's deploy receipt.
+		if _, err := env.DB.ExecContext(ctx, `DELETE FROM blk.chain_cursor WHERE cursor_name = $1`, dvpCursorName); err != nil {
+			t.Fatalf("delete chain cursor before replay: %v", err)
+		}
+
 		beforeTx := countTracedEthTransactions(t, env)
 		beforeNonce, err := chainglobals.EthClient.PendingNonceAt(ctx, signerAddr)
 		if err != nil {
@@ -219,6 +225,9 @@ func TestDvPEscrowDeployIntegration(t *testing.T) {
 		}
 		if details.Address != escrowAddr.Hex() {
 			t.Fatalf("replay returned %q, want %q", details.Address, escrowAddr.Hex())
+		}
+		if _, hasCursor, err := database.GetChainCursor(ctx, dvpCursorName); err != nil || !hasCursor {
+			t.Fatalf("GetChainCursor after replay = (hasCursor=%v, err=%v), want (true, nil)", hasCursor, err)
 		}
 
 		afterNonce, err := chainglobals.EthClient.PendingNonceAt(ctx, signerAddr)
@@ -365,6 +374,40 @@ func TestDvPEscrowDeployIntegration(t *testing.T) {
 			t.Fatalf("TOOKEN_TREASURY tx_hash = %q, want DVP_ESCROW deploy tx_hash %q", treasuryTxHash, escrowTxHash)
 		}
 	})
+
+	t.Run("detects DB treasury drift and on-chain allow-list drift", func(t *testing.T) {
+		env.SetContractRole(t, chainglobals.TookenTreasuryName, tokens.otherAddr)
+		if _, err := svc.DeployDvPEscrow(ctx, baseReq); err == nil {
+			t.Fatal("expected error when DB TOOKEN_TREASURY disagrees with on-chain treasury")
+		}
+		env.SetContractRole(t, chainglobals.TookenTreasuryName, tokens.treasuryAddr)
+
+		escrow, err := contracts.NewTookenDvPEscrow(escrowAddr, chainglobals.EthClient)
+		if err != nil {
+			t.Fatal(err)
+		}
+		disableTx, err := utils.Transact(ctx, func(auth *bind.TransactOpts) (*types.Transaction, error) {
+			return escrow.SetAllowedPaymentToken(auth, tokens.eurcAddr, false)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := utils.WaitDeployedTransaction(ctx, disableTx, false); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := svc.DeployDvPEscrow(ctx, baseReq); err == nil {
+			t.Fatal("expected error when STABLECOIN_EURC is recorded in DB but disabled on-chain")
+		}
+		enableTx, err := utils.Transact(ctx, func(auth *bind.TransactOpts) (*types.Transaction, error) {
+			return escrow.SetAllowedPaymentToken(auth, tokens.eurcAddr, true)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := utils.WaitDeployedTransaction(ctx, enableTx, false); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 func TestDvPEscrowDeployWithOwnerAddressIntegration(t *testing.T) {
@@ -489,5 +532,175 @@ func TestDvPEscrowDeployWithOwnerAddressIntegration(t *testing.T) {
 	}
 	if afterNonce != beforeNonce {
 		t.Fatalf("post-acceptOwnership replay broadcast %d unexpected transaction(s)", afterNonce-beforeNonce)
+	}
+}
+
+func TestDvPEscrowTokenAgentIntegration(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+
+	env := newChainDBEnv(ctx, t)
+	env.SetContractRole(t, chainglobals.TrexFactoryName, env.Fixture.FactoryAddr)
+	svc := NewService()
+	tokens := newDvPDeployTestTokens(ctx, t)
+	callOpts := &bind.CallOpts{Context: ctx}
+
+	// 1. Deploy a token BEFORE DvP escrow exists.
+	_, preToken, err := svc.CreateTokenWithSalt(ctx, server.CreateTokenRequest{
+		TokenName:            "Villa Pre Escrow",
+		Symbol:               "VPE",
+		NbDecimal:            18,
+		TotalShares:          "1000",
+		MaxSharesPerInvestor: "500",
+	}, "re-pre-escrow")
+	if err != nil {
+		t.Fatalf("CreateTokenWithSalt(pre): %v", err)
+	}
+
+	// Duplicate token name is rejected by idempotency check.
+	if _, err := svc.CreateToken(ctx, server.CreateTokenRequest{
+		TokenName:            "Villa Pre Escrow",
+		Symbol:               "VPE2",
+		NbDecimal:            18,
+		TotalShares:          "1000",
+		MaxSharesPerInvestor: "500",
+	}); err == nil {
+		t.Fatal("CreateToken duplicate name: expected error")
+	}
+
+	// Before DVP_ESCROW is deployed, EnsureEscrowAgentsAtStartup is a no-op and EnsureEscrowAgent reports missing role.
+	if err := svc.EnsureEscrowAgentsAtStartup(ctx); err != nil {
+		t.Fatalf("EnsureEscrowAgentsAtStartup before escrow deploy: %v", err)
+	}
+	if _, err := svc.EnsureEscrowAgent(ctx, preToken.Address); err == nil {
+		t.Fatal("EnsureEscrowAgent before escrow deploy: expected missing DVP_ESCROW role error")
+	}
+
+	// 2. Deploy DvP escrow -> must automatically grant TokenAgent on preToken.
+	escrowDetails, err := svc.DeployDvPEscrow(ctx, server.DeployDvPEscrowRequest{
+		EurcAddress:        tokens.eurcAddr.Hex(),
+		UsdcAddress:        tokens.usdcAddr.Hex(),
+		FeeTreasuryAddress: tokens.treasuryAddr.Hex(),
+	})
+	if err != nil {
+		t.Fatalf("DeployDvPEscrow: %v", err)
+	}
+	escrowAddr := common.HexToAddress(escrowDetails.Address)
+
+	preTokenContract, err := contracts.NewToken(common.HexToAddress(preToken.Address), chainglobals.EthClient)
+	if err != nil {
+		t.Fatal(err)
+	}
+	isAgentPre, err := preTokenContract.IsAgent(callOpts, escrowAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !isAgentPre {
+		t.Fatal("DeployDvPEscrow must grant TokenAgent to pre-existing token")
+	}
+	if got := countTracedEthTransactionsByName(t, env, txNameAddEscrowTokenAgent); got != 1 {
+		t.Fatalf("ADD_ESCROW_TOKEN_AGENT count = %d, want 1", got)
+	}
+
+	// 3. EnsureEscrowAgent on preToken is idempotent (added == false, zero extra tx).
+	added, err := svc.EnsureEscrowAgent(ctx, preToken.Address)
+	if err != nil {
+		t.Fatalf("EnsureEscrowAgent(idempotent): %v", err)
+	}
+	if added {
+		t.Fatal("EnsureEscrowAgent should return added=false when already agent")
+	}
+
+	// 4. Deploy a token AFTER DvP escrow exists -> escrow is registered directly in
+	//    factory TokenAgents with zero extra ADD_ESCROW_TOKEN_AGENT transaction.
+	_, postToken, err := svc.CreateTokenWithSalt(ctx, server.CreateTokenRequest{
+		TokenName:            "Villa Post Escrow",
+		Symbol:               "VPO",
+		NbDecimal:            18,
+		TotalShares:          "1000",
+		MaxSharesPerInvestor: "500",
+	}, "re-post-escrow")
+	if err != nil {
+		t.Fatalf("CreateTokenWithSalt(post): %v", err)
+	}
+	postTokenContract, err := contracts.NewToken(common.HexToAddress(postToken.Address), chainglobals.EthClient)
+	if err != nil {
+		t.Fatal(err)
+	}
+	isAgentPost, err := postTokenContract.IsAgent(callOpts, escrowAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !isAgentPost {
+		t.Fatal("CreateTokenWithSalt must register DVP_ESCROW in TokenAgents when escrow exists")
+	}
+	if got := countTracedEthTransactionsByName(t, env, txNameAddEscrowTokenAgent); got != 1 {
+		t.Fatalf("ADD_ESCROW_TOKEN_AGENT count after postToken = %d, want still 1", got)
+	}
+
+	if err := svc.EnsureEscrowAgentsAtStartup(ctx); err != nil {
+		t.Fatalf("EnsureEscrowAgentsAtStartup after escrow deploy: %v", err)
+	}
+	prevClient := chainglobals.EthClient
+	chainglobals.EthClient = nil
+	if err := svc.EnsureEscrowAgentsAtStartup(ctx); err != nil {
+		chainglobals.EthClient = prevClient
+		t.Fatalf("EnsureEscrowAgentsAtStartup with nil EthClient: %v", err)
+	}
+	chainglobals.EthClient = prevClient
+
+	// Zero DVP_ESCROW role address is handled safely by startup and explicit checks.
+	if _, err := env.DB.Exec(`UPDATE blk.contract_role SET address = '0x0000000000000000000000000000000000000000' WHERE contract_name = $1`, chainglobals.DvPEscrowName); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.EnsureEscrowAgentsAtStartup(ctx); err != nil {
+		t.Fatalf("EnsureEscrowAgentsAtStartup with zero address: %v", err)
+	}
+	if _, err := svc.EnsureEscrowAgent(ctx, postToken.Address); err == nil {
+		t.Fatal("EnsureEscrowAgent: expected error when DVP_ESCROW role has zero address")
+	}
+	// Pointing DVP_ESCROW to an EOA (no bytecode) fails on-chain verification cleanly.
+	if _, err := env.DB.Exec(`UPDATE blk.contract_role SET address = $1 WHERE contract_name = $2`, tokens.otherAddr.Hex(), chainglobals.DvPEscrowName); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.DeployDvPEscrow(ctx, server.DeployDvPEscrowRequest{
+		EurcAddress:        tokens.eurcAddr.Hex(),
+		UsdcAddress:        tokens.usdcAddr.Hex(),
+		FeeTreasuryAddress: tokens.treasuryAddr.Hex(),
+	}); err == nil {
+		t.Fatal("DeployDvPEscrow: expected error when DVP_ESCROW points to an EOA")
+	}
+	if _, err := env.DB.Exec(`UPDATE blk.contract_role SET address = $1 WHERE contract_name = $2`, escrowDetails.Address, chainglobals.DvPEscrowName); err != nil {
+		t.Fatal(err)
+	}
+
+	canceledCtx, cancelNow := context.WithCancel(ctx)
+	cancelNow()
+	if _, err := svc.EnsureEscrowAgent(canceledCtx, postToken.Address); err == nil {
+		t.Fatal("EnsureEscrowAgent: expected error on canceled context")
+	}
+	if err := svc.EnsureEscrowAgentsAtStartup(canceledCtx); err == nil {
+		t.Fatal("EnsureEscrowAgentsAtStartup: expected error on canceled context")
+	}
+	if _, err := svc.DeployDvPEscrow(canceledCtx, server.DeployDvPEscrowRequest{
+		EurcAddress:        tokens.eurcAddr.Hex(),
+		UsdcAddress:        tokens.usdcAddr.Hex(),
+		FeeTreasuryAddress: tokens.treasuryAddr.Hex(),
+	}); err == nil {
+		t.Fatal("DeployDvPEscrow: expected error on canceled context")
+	}
+
+	gotBySalt, err := svc.GetTokenBySalt(ctx, "re-post-escrow", true)
+	if err != nil || gotBySalt == nil || gotBySalt.Address != postToken.Address {
+		t.Fatalf("GetTokenBySalt: got (%+v, %v), want %s", gotBySalt, err, postToken.Address)
+	}
+	if err := svc.ValidateBurnInput(ctx, tokens.otherAddr.Hex(), tokens.treasuryAddr.Hex(), 1); !errors.Is(err, ErrInvalidBurnInput) {
+		t.Fatalf("ValidateBurnInput unknown token = %v, want ErrInvalidBurnInput", err)
+	}
+	if err := svc.ValidateBurnInput(ctx, postToken.Address, "not-an-address", 1); !errors.Is(err, ErrInvalidBurnInput) {
+		t.Fatalf("ValidateBurnInput invalid holder = %v, want ErrInvalidBurnInput", err)
+	}
+	if err := svc.ValidateBurnInput(ctx, postToken.Address, tokens.treasuryAddr.Hex(), 1); err != nil {
+		t.Fatalf("ValidateBurnInput valid = %v, want nil", err)
 	}
 }

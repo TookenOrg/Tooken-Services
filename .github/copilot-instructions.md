@@ -168,8 +168,10 @@ Required/used vars: `DATABASE_URL`, `WS_RPC_URL` (Ethereum WS RPC), `PRIVATE_KEY
 `ORDER_RESERVATION_TTL` (Go duration, default `15m`: how long an unpaid order
 holds its shares), `TREX_INIT_ENABLED` (exactly `true` enables the initialization
 routes; disabled by default), `ETH_MIN_TIP_GWEI` (priority fee floor, default 1),
-`ETH_TX_WAIT` (Go duration, default `5m`: how long to wait for mining), and
-`GIN_MODE`, read by Gin itself.
+`ETH_TX_WAIT` (Go duration, default `5m`: how long to wait for mining),
+`ETH_CONFIRMATIONS` (integer, default `2`: confirmation depth for `DvPWatcher`),
+`ETH_WATCHER_START_BLOCK` (optional integer: starting block when no `blk.chain_cursor`
+entry exists yet), and `GIN_MODE`, read by Gin itself.
 
 Local stack: `docker compose up -d --build` (PostgreSQL built from
 `tools/db/baseline.sql`, an Anvil node, the API; ports on `127.0.0.1` only,

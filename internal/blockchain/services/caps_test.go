@@ -122,7 +122,7 @@ func TestBuildTokenDetailsPassesSettingsThrough(t *testing.T) {
 	modules := []common.Address{maxBalanceModule, supplyLimitModule, transferRestrictModule}
 	settings := [][]byte{maxBalance, supplyLimit}
 
-	td := buildTokenDetails(owner, "Tooken Villa Belair #12", "TVB12", 18, common.Address{}, modules, settings)
+	td := buildTokenDetails(owner, common.Address{}, "Tooken Villa Belair #12", "TVB12", 18, common.Address{}, modules, settings)
 
 	if len(td.ComplianceSettings) > len(td.ComplianceModules) {
 		t.Fatalf("%d settings for %d modules: the factory would index past the modules", len(td.ComplianceSettings), len(td.ComplianceModules))

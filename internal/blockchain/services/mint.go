@@ -2,13 +2,13 @@ package services
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"strconv"
 	"time"
 
 	contracts "github.com/TookenOrg/tooken-services/internal/blockchain/contracts/bindings"
-	"github.com/TookenOrg/tooken-services/internal/blockchain/database"
 	"github.com/TookenOrg/tooken-services/internal/blockchain/globals"
 	"github.com/TookenOrg/tooken-services/internal/blockchain/utils"
 	"github.com/TookenOrg/tooken-services/pkg/logger"
@@ -23,7 +23,23 @@ import (
 // store its hash; only then is it sent. sent says whether the mint may have
 // reached the network: when it is false, nothing was broadcast.
 func (s *Service) SendMintShares(ctx context.Context, tokenAddress, wallet string, shares int, record func(txHash string) error) (string, bool, error) {
+	if record == nil {
+		return "", false, errors.New("a record function is required: the hash must be stored before sending")
+	}
+	return s.SendMintSharesWithRawTx(ctx, tokenAddress, wallet, shares, func(txHash string, _ uint64, _ []byte) error {
+		return record(txHash)
+	})
+}
 
+// SendMintSharesWithRawTx signs a mint transaction, persists its hash, signer
+// nonce, and raw RLP-encoded bytes through record before broadcasting, and
+// treats any ambiguous network failure during send as potentially broadcast.
+func (s *Service) SendMintSharesWithRawTx(
+	ctx context.Context,
+	tokenAddress, wallet string,
+	shares int,
+	record func(txHash string, nonce uint64, rawTx []byte) error,
+) (string, bool, error) {
 	if shares <= 0 {
 		return "", false, fmt.Errorf("shares must be greater than zero, got %d", shares)
 	}
@@ -33,9 +49,12 @@ func (s *Service) SendMintShares(ctx context.Context, tokenAddress, wallet strin
 	if record == nil {
 		return "", false, errors.New("a record function is required: the hash must be stored before sending")
 	}
+	if globals.EthClient == nil {
+		return "", false, errors.New("ethereum client is not initialized")
+	}
 
 	// The token says how many decimals one share is worth on chain.
-	token, err := database.GetTokenByAddress(ctx, tokenAddress)
+	token, err := dvpLookupTokenByAddr(ctx, tokenAddress)
 	if err != nil {
 		return "", false, err
 	}
@@ -67,24 +86,21 @@ func (s *Service) SendMintShares(ctx context.Context, tokenAddress, wallet strin
 			return nil, fmt.Errorf("sign mint of %d shares to %s: %w", shares, wallet, err)
 		}
 
+		rawTx, marshalErr := tx.MarshalBinary()
+		if marshalErr != nil {
+			return nil, fmt.Errorf("encode signed mint transaction: %w", marshalErr)
+		}
+
 		txHash = tx.Hash().Hex()
 
-		if err := record(txHash); err != nil {
+		if err := record(txHash, tx.Nonce(), rawTx); err != nil {
 			return tx, fmt.Errorf("record mint hash %s before sending: %w", txHash, err)
 		}
 
-		if err := globals.EthClient.SendTransaction(opts.Context, tx); err != nil {
-			// opts.Context may be the one that just expired: ask with a fresh one.
-			lookupCtx, cancel := context.WithTimeout(ctx, mintLookupTimeout)
-			defer cancel()
-
-			_, _, byHashErr := globals.EthClient.TransactionByHash(lookupCtx, tx.Hash())
-			if !mintMayHaveBeenSent(byHashErr) {
-				return tx, fmt.Errorf("send mint of %d shares to %s: %w", shares, wallet, err)
-			}
-
-			logger.LogWarn("⚠️ Sending mint [%s] returned an error (%s) and the node cannot rule it out: treating it as sent",
-				txHash, err.Error())
+		if sendErr := globals.EthClient.SendTransaction(opts.Context, tx); sendErr != nil {
+			maySent, finalErr := dvpConfirmNonIdempotentSendOutcome(ctx, tx.Hash(), "mint", sendErr)
+			sent = maySent
+			return tx, finalErr
 		}
 
 		sent = true
@@ -155,6 +171,15 @@ func (s *Service) MintReceipt(ctx context.Context, txHash, wallet string, shares
 		return false, false, fmt.Errorf("wait for mint %s: %w", txHash, err)
 	}
 
+	receipt, confirmed, err := dvpWaitConfirmations(waitCtx, receipt)
+	if err != nil {
+		return false, false, err
+	}
+	if !confirmed {
+		logger.LogWarn("⚠️ Mint %s has not reached required confirmations yet: leaving the order as it is", txHash)
+		return false, false, nil
+	}
+
 	if receipt.Status != types.ReceiptStatusSuccessful {
 		logger.LogWarn("⚠️ Mint %s reverted in block %d", txHash, receipt.BlockNumber.Uint64())
 		return true, false, nil
@@ -199,9 +224,12 @@ func mintTransferFound(ctx context.Context, receipt *types.Receipt, wallet commo
 			continue
 		}
 
-		token, err := database.GetTokenByAddress(ctx, entry.Address.Hex())
+		token, err := dvpLookupTokenByAddr(ctx, entry.Address.Hex())
 		if err != nil {
-			continue // a Transfer from a contract that is not one of our tokens
+			if errors.Is(err, sql.ErrNoRows) {
+				continue // a Transfer from a contract that is not one of our tokens
+			}
+			return false, fmt.Errorf("look up token %s while checking mint receipt: %w", entry.Address.Hex(), err)
 		}
 
 		amount, err := sharesToBaseUnits(strconv.Itoa(shares), int(token.NbDecimal))
@@ -236,7 +264,7 @@ func (s *Service) CompareTotalSupply(ctx context.Context, tokenAddress string, s
 	readCtx, cancel := context.WithTimeout(ctx, supplyReadTimeout)
 	defer cancel()
 
-	token, err := database.GetTokenByAddress(readCtx, tokenAddress)
+	token, err := dvpLookupTokenByAddr(readCtx, tokenAddress)
 	if err != nil {
 		return 0, err
 	}

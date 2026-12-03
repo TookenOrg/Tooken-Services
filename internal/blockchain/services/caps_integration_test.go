@@ -383,7 +383,7 @@ func TestCapsIntegration(t *testing.T) {
 	// deployRaw sends a suite deployment through the factory and reports a revert as
 	// an error instead of failing the test.
 	deployRaw := func(salt string, modules []common.Address, settings [][]byte) error {
-		details := buildTokenDetails(f.Deployer, "Tooken "+salt, strings.ToUpper(salt), 18, sharedIRS, modules, settings)
+		details := buildTokenDetails(f.Deployer, common.Address{}, "Tooken "+salt, strings.ToUpper(salt), 18, sharedIRS, modules, settings)
 		tx, err := f.Factory.DeployTREXSuite(f.Auth, salt, details, defineClaimSuiteDetails(f.ClaimIssuer))
 		return sendAndWait(ctx, f.Client, tx, err)
 	}

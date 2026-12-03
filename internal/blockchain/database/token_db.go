@@ -130,3 +130,39 @@ func InsertToken(ctx context.Context, symbol, tokenName, salt, address string, n
 
 	return
 }
+
+// ListAllTokens returns every deployed security token recorded in blk.token,
+// ordered from oldest to newest.
+func ListAllTokens(ctx context.Context) ([]server.TokenInfos, error) {
+	rows, err := globals.DB.QueryContext(ctx, `
+		SELECT id, symbol, token_name, salt, address, nb_decimal, modular_compliance_addr, created_at
+		FROM blk.token
+		ORDER BY id ASC
+	`)
+	if err != nil {
+		return nil, fmt.Errorf("list tokens: %w", err)
+	}
+	defer rows.Close()
+
+	var tokens []server.TokenInfos
+	for rows.Next() {
+		var row server.TokenInfos
+		if err := rows.Scan(
+			&row.Id,
+			&row.Symbol,
+			&row.TokenName,
+			&row.Salt,
+			&row.Address,
+			&row.NbDecimal,
+			&row.ModularComplianceAddr,
+			&row.CreatedAt,
+		); err != nil {
+			return nil, fmt.Errorf("scan token row: %w", err)
+		}
+		tokens = append(tokens, row)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate tokens: %w", err)
+	}
+	return tokens, nil
+}

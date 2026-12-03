@@ -109,6 +109,15 @@ func TestStartDeliveryRefusesWhatCannotBeMinted(t *testing.T) {
 			},
 			reason: "token",
 		},
+		{
+			name: "the order carries no payment record",
+			fixture: func() orderFixture {
+				f := aPaidOrder()
+				f.withPayment = false
+				return f
+			},
+			reason: "payment",
+		},
 	}
 
 	for _, tc := range cases {

@@ -84,6 +84,8 @@ func startServer() {
 	defer stop()
 	context.AfterFunc(ctx, stop)
 
+	h.StartWorkers(ctx)
+
 	logger.LogInfo("Starting server on %s", ln.Addr())
 	if err := serve(ctx, &http.Server{Handler: engine}, ln, h, runtimeStopTimeouts()); err != nil {
 		log.Fatalf("Server stopped: %v", err)

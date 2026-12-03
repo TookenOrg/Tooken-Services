@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"sync"
 
 	"github.com/TookenOrg/tooken-services/internal/api/server"
 	contracts "github.com/TookenOrg/tooken-services/internal/blockchain/contracts/bindings"
@@ -15,7 +16,10 @@ import (
 	"github.com/ethereum/go-ethereum/accounts/abi/bind"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/crypto"
 )
+
+var deployEscrowMu sync.Mutex
 
 // ErrInvalidDvPEscrowInput marks a request validation error so handlers can
 // reject malformed or conflicting input synchronously with 400 Bad Request.
@@ -25,6 +29,7 @@ const (
 	txNameAllowPaymentTokenEURC   = "ALLOW_PAYMENT_TOKEN_EURC"
 	txNameAllowPaymentTokenUSDC   = "ALLOW_PAYMENT_TOKEN_USDC"
 	txNameTransferEscrowOwnership = "TRANSFER_DVP_ESCROW_OWNERSHIP"
+	txNameAddEscrowTokenAgent     = "ADD_ESCROW_TOKEN_AGENT"
 )
 
 type parsedDvPEscrowInput struct {
@@ -103,6 +108,9 @@ func (s *Service) DeployDvPEscrow(ctx context.Context, req server.DeployDvPEscro
 		return server.ContractDetails{}, err
 	}
 
+	deployEscrowMu.Lock()
+	defer deployEscrowMu.Unlock()
+
 	signerAddr := utils.GetEthFrom()
 
 	escrowAddr, escrow, err := ensureDvPEscrowContract(ctx, input.feeTreasury)
@@ -132,6 +140,10 @@ func (s *Service) DeployDvPEscrow(ctx context.Context, req server.DeployDvPEscro
 		return server.ContractDetails{}, err
 	}
 
+	if err := ensureEscrowAgentOnExistingTokens(ctx, escrowAddr); err != nil {
+		return server.ContractDetails{}, err
+	}
+
 	if input.hasOwner && input.owner != signerAddr {
 		if err := ensureEscrowOwnershipTransfer(ctx, escrow, signerAddr, input.owner); err != nil {
 			return server.ContractDetails{}, err
@@ -142,6 +154,110 @@ func (s *Service) DeployDvPEscrow(ctx context.Context, req server.DeployDvPEscro
 		Name:    globals.DvPEscrowName,
 		Address: escrowAddr.Hex(),
 	}, nil
+}
+
+// EnsureEscrowAgent grants the TokenAgent role to the configured DvP escrow
+// contract on tokenAddress when it does not already hold it. It is a no-op and
+// sends zero transactions when the escrow is already a TokenAgent.
+func (s *Service) EnsureEscrowAgent(ctx context.Context, tokenAddress string) (bool, error) {
+	if !common.IsHexAddress(tokenAddress) {
+		return false, fmt.Errorf("invalid token address %q", tokenAddress)
+	}
+	tokenAddr := common.HexToAddress(tokenAddress)
+	if tokenAddr == (common.Address{}) {
+		return false, errors.New("token address must not be the zero address")
+	}
+
+	escrowRole, err := database.GetContractRoleByName(ctx, globals.DvPEscrowName)
+	if err != nil {
+		return false, fmt.Errorf("read %s role: %w", globals.DvPEscrowName, err)
+	}
+	escrowAddr := common.HexToAddress(escrowRole.Address)
+	if escrowAddr == (common.Address{}) {
+		return false, fmt.Errorf("%s role has zero address", globals.DvPEscrowName)
+	}
+
+	return ensureEscrowAgentOnToken(ctx, tokenAddr, escrowAddr)
+}
+
+// EnsureEscrowAgentsAtStartup performs a best-effort idempotent startup check
+// ensuring every existing security token grants the TokenAgent role to the
+// configured TookenDvPEscrow contract. When DVP_ESCROW is not yet deployed or
+// the Ethereum client is unavailable, it returns nil without sending any tx.
+func (s *Service) EnsureEscrowAgentsAtStartup(ctx context.Context) error {
+	if globals.EthClient == nil {
+		return nil
+	}
+	escrowRole, err := database.GetContractRoleByName(ctx, globals.DvPEscrowName)
+	if err != nil {
+		if errors.Is(err, database.ErrContractRoleNotFound) {
+			return nil
+		}
+		return err
+	}
+	if !common.IsHexAddress(escrowRole.Address) {
+		return nil
+	}
+	escrowAddr := common.HexToAddress(escrowRole.Address)
+	if escrowAddr == (common.Address{}) {
+		return nil
+	}
+	return ensureEscrowAgentOnExistingTokens(ctx, escrowAddr)
+}
+
+func ensureEscrowAgentOnExistingTokens(ctx context.Context, escrowAddr common.Address) error {
+	tokens, err := database.ListAllTokens(ctx)
+	if err != nil {
+		return fmt.Errorf("list existing tokens for escrow agent grant: %w", err)
+	}
+	var errs []error
+	for _, tok := range tokens {
+		if _, err := ensureEscrowAgentOnToken(ctx, common.HexToAddress(tok.Address), escrowAddr); err != nil {
+			errs = append(errs, fmt.Errorf("grant escrow agent on token %s (%s): %w", tok.Symbol, tok.Address, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func ensureEscrowAgentOnToken(ctx context.Context, tokenAddr, escrowAddr common.Address) (bool, error) {
+	tokenInstance, err := contracts.NewToken(tokenAddr, globals.EthClient)
+	if err != nil {
+		return false, fmt.Errorf("bind token %s: %w", tokenAddr.Hex(), err)
+	}
+
+	isAgent, err := tokenInstance.IsAgent(&bind.CallOpts{Context: ctx}, escrowAddr)
+	if err != nil {
+		return false, fmt.Errorf("check escrow agent on token %s: %w", tokenAddr.Hex(), err)
+	}
+	if isAgent {
+		return false, nil
+	}
+
+	logger.LogInfo("💌 Granting TokenAgent role to DvP escrow %s on token %s...", escrowAddr.Hex(), tokenAddr.Hex())
+	tx, err := utils.Transact(ctx, func(auth *bind.TransactOpts) (*types.Transaction, error) {
+		return tokenInstance.AddAgent(auth, escrowAddr)
+	})
+	if err != nil {
+		return false, fmt.Errorf("add escrow agent on token %s: %w", tokenAddr.Hex(), err)
+	}
+
+	deployedTx, err := utils.WaitDeployedTransaction(ctx, tx, false)
+	if err != nil {
+		return false, fmt.Errorf("wait add escrow agent on token %s: %w", tokenAddr.Hex(), err)
+	}
+
+	if err := database.InsertEthTransaction(
+		ctx,
+		deployedTx.Tx.Hash().Hex(),
+		txNameAddEscrowTokenAgent,
+		deployedTx.ToAddressHex(),
+		deployedTx.BlockNumber.Int64(),
+		big.Int{},
+	); err != nil {
+		return false, fmt.Errorf("trace add escrow agent on token %s: %w", tokenAddr.Hex(), err)
+	}
+
+	return true, nil
 }
 
 func ensureDvPEscrowContract(ctx context.Context, treasuryAddr common.Address) (common.Address, *contracts.TookenDvPEscrow, error) {
@@ -155,6 +271,9 @@ func ensureDvPEscrowContract(ctx context.Context, treasuryAddr common.Address) (
 
 		var escrowAddr common.Address
 		tx, err := utils.Transact(ctx, func(auth *bind.TransactOpts) (*types.Transaction, error) {
+			if auth.Nonce != nil && crypto.CreateAddress(auth.From, auth.Nonce.Uint64()) == treasuryAddr {
+				return nil, fmt.Errorf("%w: feeTreasuryAddress must not equal the deployed DvP escrow address", ErrInvalidDvPEscrowInput)
+			}
 			var deployTx *types.Transaction
 			var derr error
 			// Deploy with the backend signer as initialOwner so it can execute the
@@ -199,6 +318,14 @@ func ensureDvPEscrowContract(ctx context.Context, treasuryAddr common.Address) (
 			return common.Address{}, nil, fmt.Errorf("record %s role: %w", globals.TookenTreasuryName, err)
 		}
 
+		// Seed the block watcher cursor just before the deployment block so the
+		// first catch-up scan always covers every event emitted since deployment.
+		if deployedTx.BlockNumber.Uint64() > 0 {
+			if chainID, chainErr := globals.EthClient.ChainID(ctx); chainErr == nil && chainID != nil {
+				_ = database.UpsertChainCursor(ctx, dvpCursorName, chainID.Int64(), escrowAddr.Hex(), deployedTx.BlockNumber.Uint64()-1)
+			}
+		}
+
 		escrow, err := contracts.NewTookenDvPEscrow(escrowAddr, globals.EthClient)
 		if err != nil {
 			return common.Address{}, nil, fmt.Errorf("bind DvP escrow: %w", err)
@@ -208,6 +335,13 @@ func ensureDvPEscrowContract(ctx context.Context, treasuryAddr common.Address) (
 	}
 
 	escrowAddr := common.HexToAddress(existingEscrow.Address)
+	if treasuryAddr == escrowAddr {
+		return common.Address{}, nil, fmt.Errorf(
+			"%w: feeTreasuryAddress must not equal DvP escrow address %s",
+			ErrInvalidDvPEscrowInput,
+			escrowAddr.Hex(),
+		)
+	}
 	escrow, err := contracts.NewTookenDvPEscrow(escrowAddr, globals.EthClient)
 	if err != nil {
 		return common.Address{}, nil, fmt.Errorf("bind existing DvP escrow at %s: %w", escrowAddr.Hex(), err)
@@ -245,7 +379,30 @@ func ensureDvPEscrowContract(ctx context.Context, treasuryAddr common.Address) (
 		)
 	}
 
+	seedDvPCursorIfMissing(ctx, escrowAddr)
+
 	return escrowAddr, escrow, nil
+}
+
+func seedDvPCursorIfMissing(ctx context.Context, escrowAddr common.Address) {
+	if globals.EthClient == nil {
+		return
+	}
+	_, hasCursor, err := database.GetChainCursor(ctx, dvpCursorName)
+	if err != nil || hasCursor {
+		return
+	}
+	deployTxHash, err := database.GetContractRoleTxHashByName(ctx, globals.DvPEscrowName)
+	if err != nil || deployTxHash == "" {
+		return
+	}
+	receipt, err := globals.EthClient.TransactionReceipt(ctx, common.HexToHash(deployTxHash))
+	if err != nil || receipt == nil || receipt.BlockNumber == nil || receipt.BlockNumber.Uint64() == 0 {
+		return
+	}
+	if chainID, chainErr := globals.EthClient.ChainID(ctx); chainErr == nil && chainID != nil {
+		_ = database.UpsertChainCursor(ctx, dvpCursorName, chainID.Int64(), escrowAddr.Hex(), receipt.BlockNumber.Uint64()-1)
+	}
 }
 
 func ensureAllowedPaymentToken(

@@ -12,16 +12,17 @@ import (
 // LockedRealEstateDTO is the asset as it is once the lock is held. Every
 // business check of the order reads it, never an earlier read.
 type LockedRealEstateDTO struct {
-	StatusID             int
-	Active               bool
-	Deleted              bool
-	Tokenized            bool
-	HasSharesConfig      bool
-	TotalShares          int64
-	PricePerShare        decimal.Decimal
-	CurrencyCode         string
-	EntryFeeRate         decimal.NullDecimal // NULL: no entry fee
-	MaxSharesPerInvestor sql.NullInt64       // NULL: no cap
+	StatusID                     int
+	Active                       bool
+	Deleted                      bool
+	Tokenized                    bool
+	HasSharesConfig              bool
+	TotalShares                  int64
+	PricePerShare                decimal.Decimal
+	CurrencyCode                 string
+	EntryFeeRate                 decimal.NullDecimal // NULL: no entry fee
+	MaxSharesPerInvestor         sql.NullInt64       // NULL: no cap
+	EffectivePayoutWalletAddress sql.NullString      // COALESCE(sc.payout_wallet_address, iss.wallet_address)
 }
 
 // LockRealEstate takes the row lock on the asset.
@@ -58,10 +59,13 @@ SELECT
     COALESCE(sc.price_per_share, 0),
     COALESCE(sc.currency_code, ''),
     sc.entry_fee_rate,
-    sc.max_shares_per_investor
+    sc.max_shares_per_investor,
+    COALESCE(sc.payout_wallet_address, iss.wallet_address)
 FROM ass.real_estate re
 LEFT JOIN ass.real_estate_shares_config sc
     ON sc.real_estate_id = re.id
+LEFT JOIN ass.issuer iss
+    ON iss.id = re.issuer_id
 WHERE re.id = $1
 `
 
@@ -77,6 +81,7 @@ WHERE re.id = $1
 		&a.CurrencyCode,
 		&a.EntryFeeRate,
 		&a.MaxSharesPerInvestor,
+		&a.EffectivePayoutWalletAddress,
 	)
 	if err != nil {
 		return LockedRealEstateDTO{}, fmt.Errorf("read locked real estate %d: %w", realEstateID, err)

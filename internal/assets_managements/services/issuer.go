@@ -10,6 +10,7 @@ import (
 
 	"github.com/TookenOrg/tooken-services/internal/api/server"
 	"github.com/TookenOrg/tooken-services/internal/assets_managements/database"
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/lib/pq"
 )
 
@@ -34,6 +35,27 @@ var (
 // leiCodeRe mirrors constraint issuer_lei_ck. Validating here turns a raw
 // constraint name into a message naming the field.
 var leiCodeRe = regexp.MustCompile(`^[A-Z0-9]{20}$`)
+
+// evmAddressRe matches a 0x-prefixed 20-byte EVM address.
+var evmAddressRe = regexp.MustCompile(`^0x[a-fA-F0-9]{40}$`)
+
+// normalizeOptionalEVMAddress validates an optional EVM address, rejects the
+// zero address, and canonicalises non-empty values to EIP-55 checksum form.
+func normalizeOptionalEVMAddress(raw *string) (*string, string, bool) {
+	trimmed := trimmedPtr(raw)
+	if trimmed == nil {
+		return nil, "", true
+	}
+	if !evmAddressRe.MatchString(*trimmed) {
+		return nil, "must be a 0x-prefixed 40-hex-character EVM address", false
+	}
+	addr := common.HexToAddress(*trimmed)
+	if addr == (common.Address{}) {
+		return nil, "cannot be the zero address", false
+	}
+	checksummed := addr.Hex()
+	return &checksummed, "", true
+}
 
 const (
 	maxIssuerNameLength         = 255
@@ -195,12 +217,18 @@ func (s *Service) PatchIssuer(ctx context.Context, id int, patch server.IssuerPa
 		return server.Issuer{}, err
 	}
 
+	if current.WalletAddress != nil && in.WalletAddress == nil && state.FundraisingWithoutOverrideCount > 0 {
+		return server.Issuer{}, issuerConflict(
+			"this issuer carries %d asset(s) in fundraising without an asset-level payout wallet override; set an override first before clearing wallet_address",
+			state.FundraisingWithoutOverrideCount)
+	}
+
 	if err := database.UpdateIssuer(ctx, id, in); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			// The guard above read the state on another connection, so an asset
 			// may have been published in between; the write carries the same
 			// condition and declined. Only the refusal path pays the re-read.
-			return server.Issuer{}, explainIssuerWriteRefusal(ctx, id, in.StatusId)
+			return server.Issuer{}, explainIssuerWriteRefusal(ctx, id, in)
 		}
 		return server.Issuer{}, translateIssuerWriteError(err)
 	}
@@ -215,7 +243,7 @@ func (s *Service) PatchIssuer(ctx context.Context, id int, patch server.IssuerPa
 // and the write, and the price of that is Postgres reporting only "0 rows",
 // never why. Re-reading the state is what turns the count back into a message a
 // manager can act on.
-func explainIssuerWriteRefusal(ctx context.Context, id int, target int) error {
+func explainIssuerWriteRefusal(ctx context.Context, id int, in database.IssuerWriteDTO) error {
 	state, err := database.GetIssuerGuardState(ctx, id)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -224,10 +252,22 @@ func explainIssuerWriteRefusal(ctx context.Context, id int, target int) error {
 		return err
 	}
 
+	if state.StatusId == database.IssuerStatusDissolved {
+		return issuerConflict(
+			"a dissolved issuer is final and can no longer be modified")
+	}
+
+	target := in.StatusId
 	if target != database.IssuerStatusActive && state.PublishedCount > 0 {
 		return issuerConflict(
 			"this issuer carries %d published asset(s); unpublish them before setting it to %s",
 			state.PublishedCount, issuerStatusLabels[target])
+	}
+
+	if (in.WalletAddress == nil || strings.TrimSpace(*in.WalletAddress) == "") && state.FundraisingWithoutOverrideCount > 0 {
+		return issuerConflict(
+			"this issuer carries %d asset(s) in fundraising without an asset-level payout wallet override; set an override first before clearing wallet_address",
+			state.FundraisingWithoutOverrideCount)
 	}
 
 	return ErrIssuerNotFound
@@ -454,6 +494,7 @@ func storedIssuerWriteDTO(dto database.IssuerDTO) database.IssuerWriteDTO {
 		RegistrationNumber: dto.RegistrationNumber,
 		CountryCode:        dto.CountryCode,
 		LeiCode:            dto.LeiCode,
+		WalletAddress:      dto.WalletAddress,
 		StatusId:           dto.StatusId,
 	}
 }
@@ -469,6 +510,7 @@ func toIssuerWriteRequest(dto database.IssuerDTO) server.IssuerWriteRequest {
 		RegistrationNumber: dto.RegistrationNumber,
 		CountryCode:        dto.CountryCode,
 		LeiCode:            dto.LeiCode,
+		WalletAddress:      dto.WalletAddress,
 		StatusId:           &statusID,
 	}
 }
@@ -496,6 +538,9 @@ func applyIssuerPatch(current server.IssuerWriteRequest, patch server.IssuerPatc
 	}
 	if patch.LeiCode != nil {
 		merged.LeiCode = patch.LeiCode
+	}
+	if patch.WalletAddress != nil {
+		merged.WalletAddress = patch.WalletAddress
 	}
 	if patch.StatusId != nil {
 		merged.StatusId = patch.StatusId
@@ -563,6 +608,12 @@ func toIssuerWriteDTO(req server.IssuerWriteRequest) (database.IssuerWriteDTO, e
 		in.LeiCode = &upper
 	}
 
+	walletAddr, reason, ok := normalizeOptionalEVMAddress(req.WalletAddress)
+	if !ok {
+		return in, invalidIssuer("wallet_address %s, got %q", reason, *req.WalletAddress)
+	}
+	in.WalletAddress = walletAddr
+
 	if req.StatusId != nil {
 		if _, known := issuerStatusLabels[*req.StatusId]; !known {
 			return in, invalidIssuer("status_id %d does not refer to an existing status", *req.StatusId)
@@ -585,6 +636,7 @@ func toServerIssuer(dto database.IssuerDTO) server.Issuer {
 		RegistrationNumber: dto.RegistrationNumber,
 		CountryCode:        dto.CountryCode,
 		LeiCode:            dto.LeiCode,
+		WalletAddress:      dto.WalletAddress,
 		StatusId:           dto.StatusId,
 		Status:             dto.StatusCode,
 		RealEstateCount:    &count,
@@ -631,6 +683,8 @@ func translateIssuerWriteError(err error) error {
 			return invalidIssuer("country_code must be an ISO 3166-1 alpha-2 code")
 		case "issuer_lei_ck":
 			return invalidIssuer("lei_code must be 20 upper-case alphanumerics")
+		case "issuer_wallet_address_ck":
+			return invalidIssuer("wallet_address must be a non-zero 0x-prefixed EVM address")
 		}
 		return invalidIssuer("a value is out of the range allowed by the database (%s)", pqErr.Constraint)
 	case "string_data_right_truncation":

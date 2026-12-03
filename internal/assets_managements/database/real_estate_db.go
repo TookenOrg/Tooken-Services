@@ -124,28 +124,38 @@ func GetRealEstatesByIDs(ctx context.Context, ids []int, includeUnpublished bool
 // published yet. For anyone else such an asset yields sql.ErrNoRows, so a draft
 // answers 404 exactly like an identifier that never existed: its existence is
 // not disclosed.
+type rowQueryer interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
 func GetRealEstateById(ctx context.Context, id int, includeUnpublished bool) (RealEstateDTO, error) {
+	return getRealEstateByIdQ(ctx, globals.DB, id, includeUnpublished)
+}
+
+func getRealEstateByIdQ(ctx context.Context, q rowQueryer, id int, includeUnpublished bool) (RealEstateDTO, error) {
 	cols := realEstateCoreColumns
 	query := buildRealEstateQuery(cols,
 		"WHERE re.id = $1 AND re.deleted_at IS NULL AND (re.active = true OR $2)")
 
-	row := globals.DB.QueryRowContext(ctx, query, id, includeUnpublished)
+	row := q.QueryRowContext(ctx, query, id, includeUnpublished)
 
 	estate, err := scanRealEstate(row, cols)
 	if err != nil {
 		return RealEstateDTO{}, err
 	}
 
-	if estate.Address, err = getRealEstateAddress(ctx, id); err != nil {
+	if estate.Address, err = getRealEstateAddressQ(ctx, q, id); err != nil {
 		return RealEstateDTO{}, err
 	}
-	if estate.Issuer, err = getRealEstateIssuer(ctx, estate.IssuerId); err != nil {
+	if estate.Issuer, err = getRealEstateIssuerQ(ctx, q, estate.IssuerId); err != nil {
 		return RealEstateDTO{}, err
 	}
-	if estate.Token, err = getRealEstateToken(ctx, estate.TokenId); err != nil {
+	if estate.Token, err = getRealEstateTokenQ(ctx, q, estate.TokenId); err != nil {
 		return RealEstateDTO{}, err
 	}
-	if estate.Media, err = getRealEstateMedia(ctx, id); err != nil {
+	if estate.Media, err = getRealEstateMediaQ(ctx, q, id); err != nil {
 		return RealEstateDTO{}, err
 	}
 
@@ -154,9 +164,9 @@ func GetRealEstateById(ctx context.Context, id int, includeUnpublished bool) (Re
 	return estate, nil
 }
 
-// getRealEstateAddress returns nil when the asset has no address recorded: a
+// getRealEstateAddressQ returns nil when the asset has no address recorded: a
 // draft record is a normal case, not an error.
-func getRealEstateAddress(ctx context.Context, realEstateID int) (*RealEstateAddressDTO, error) {
+func getRealEstateAddressQ(ctx context.Context, q rowQueryer, realEstateID int) (*RealEstateAddressDTO, error) {
 	const query = `
 SELECT street, street_complement, postal_code, city, region,
        country_code, latitude, longitude, created_at, updated_at
@@ -165,7 +175,7 @@ WHERE real_estate_id = $1
 `
 
 	var a RealEstateAddressDTO
-	err := globals.DB.QueryRowContext(ctx, query, realEstateID).Scan(
+	err := q.QueryRowContext(ctx, query, realEstateID).Scan(
 		&a.Street, &a.StreetComplement, &a.PostalCode, &a.City, &a.Region,
 		&a.CountryCode, &a.Latitude, &a.Longitude, &a.CreatedAt, &a.UpdatedAt,
 	)
@@ -179,16 +189,16 @@ WHERE real_estate_id = $1
 	return &a, nil
 }
 
-// getRealEstateIssuer: issuer_id stays nullable as long as the asset is not
+// getRealEstateIssuerQ: issuer_id stays nullable as long as the asset is not
 // attached to any legal vehicle.
-func getRealEstateIssuer(ctx context.Context, issuerID *int) (*RealEstateIssuerDTO, error) {
+func getRealEstateIssuerQ(ctx context.Context, q rowQueryer, issuerID *int) (*RealEstateIssuerDTO, error) {
 	if issuerID == nil {
 		return nil, nil
 	}
 
 	const query = `
 SELECT i.id, i.name, i.legal_form, i.registration_number,
-       i.country_code, i.lei_code, i.status_id, ist.code
+       i.country_code, i.lei_code, i.wallet_address, i.status_id, ist.code
 FROM ass.issuer i
 JOIN ass.issuer_status ist
     ON ist.id = i.status_id
@@ -196,9 +206,9 @@ WHERE i.id = $1
 `
 
 	var s RealEstateIssuerDTO
-	err := globals.DB.QueryRowContext(ctx, query, *issuerID).Scan(
+	err := q.QueryRowContext(ctx, query, *issuerID).Scan(
 		&s.Id, &s.Name, &s.LegalForm, &s.RegistrationNumber,
-		&s.CountryCode, &s.LeiCode, &s.StatusId, &s.StatusCode,
+		&s.CountryCode, &s.LeiCode, &s.WalletAddress, &s.StatusId, &s.StatusCode,
 	)
 	if err == sql.ErrNoRows {
 		return nil, nil
@@ -210,9 +220,9 @@ WHERE i.id = $1
 	return &s, nil
 }
 
-// getRealEstateToken: a NULL token_id means "not tokenized yet"
+// getRealEstateTokenQ: a NULL token_id means "not tokenized yet"
 // (migration 000008).
-func getRealEstateToken(ctx context.Context, tokenID *int) (*RealEstateTokenDTO, error) {
+func getRealEstateTokenQ(ctx context.Context, q rowQueryer, tokenID *int) (*RealEstateTokenDTO, error) {
 	if tokenID == nil {
 		return nil, nil
 	}
@@ -225,7 +235,7 @@ WHERE id = $1
 `
 
 	var t RealEstateTokenDTO
-	err := globals.DB.QueryRowContext(ctx, query, *tokenID).Scan(
+	err := q.QueryRowContext(ctx, query, *tokenID).Scan(
 		&t.Id, &t.Symbol, &t.TokenName, &t.Address, &t.NbDecimal,
 		&t.ModularComplianceAddr, &t.CreatedAt,
 	)
@@ -239,8 +249,8 @@ WHERE id = $1
 	return &t, nil
 }
 
-// getRealEstateMedia returns the ordered gallery, cover first.
-func getRealEstateMedia(ctx context.Context, realEstateID int) ([]RealEstateMediaDTO, error) {
+// getRealEstateMediaQ returns the ordered gallery, cover first.
+func getRealEstateMediaQ(ctx context.Context, q rowQueryer, realEstateID int) ([]RealEstateMediaDTO, error) {
 	const query = `
 SELECT id, url, alt_text, media_type, position, is_cover, created_at
 FROM ass.real_estate_media
@@ -248,7 +258,7 @@ WHERE real_estate_id = $1
 ORDER BY is_cover DESC, position, id
 `
 
-	rows, err := globals.DB.QueryContext(ctx, query, realEstateID)
+	rows, err := q.QueryContext(ctx, query, realEstateID)
 	if err != nil {
 		return nil, err
 	}

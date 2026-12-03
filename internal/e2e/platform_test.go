@@ -404,11 +404,13 @@ func (p *platform) createAsset(t *testing.T, spec assetSpec) int {
 	t.Helper()
 
 	registration := fmt.Sprintf("B%d", emailSequence.Add(1))
+	defaultIssuerWallet := "0x1111111111111111111111111111111111111111"
 	r := p.call(t, http.MethodPost, "/assets/issuers", p.admin.token, server.IssuerWriteRequest{
 		Name:               spec.title + " SCI",
 		LegalForm:          "SCI",
 		CountryCode:        "FR",
 		RegistrationNumber: &registration,
+		WalletAddress:      &defaultIssuerWallet,
 	}).expect(t, http.StatusCreated, "issuer of "+spec.title)
 	issuer := decode[server.Issuer](t, r)
 

@@ -109,3 +109,14 @@ func TestValidateDeployDvPEscrowInput(t *testing.T) {
 		})
 	}
 }
+
+func TestEnsureEscrowAgentValidation(t *testing.T) {
+	svc := NewService()
+
+	if _, err := svc.EnsureEscrowAgent(t.Context(), "not-an-address"); err == nil {
+		t.Fatal("expected error for malformed token address")
+	}
+	if _, err := svc.EnsureEscrowAgent(t.Context(), "0x0000000000000000000000000000000000000000"); err == nil {
+		t.Fatal("expected error for zero token address")
+	}
+}

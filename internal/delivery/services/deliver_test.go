@@ -132,13 +132,14 @@ func (p *deliveryProbe) run(minter TokenMinter, orderRef string) {
 
 func aTarget() database.DeliveryTargetDTO {
 	return database.DeliveryTargetDTO{
-		OrderID:      1,
-		UserID:       7,
-		Shares:       10,
-		Wallet:       "0x1111111111111111111111111111111111111111",
-		TokenAddress: "0x2222222222222222222222222222222222222222",
-		RealEstateID: 12,
-		TotalShares:  100,
+		OrderID:         1,
+		UserID:          7,
+		Shares:          10,
+		Wallet:          "0x1111111111111111111111111111111111111111",
+		TokenAddress:    "0x2222222222222222222222222222222222222222",
+		RealEstateID:    12,
+		TotalShares:     100,
+		PaymentProvider: "MANUAL",
 	}
 }
 

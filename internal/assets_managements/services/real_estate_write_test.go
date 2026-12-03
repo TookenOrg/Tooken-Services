@@ -390,6 +390,58 @@ func TestApplyPatch(t *testing.T) {
 			t.Errorf("description not cleared: %q", *in.Description)
 		}
 	})
+
+	t.Run("allocates nil Specification and Configuration sections and merges all optional fields", func(t *testing.T) {
+		bare := validRequest()
+		bare.Specification = nil
+		bare.Configuration = nil
+		estateType := 2
+		issuerID := 11
+		freq := 4
+		freqType := 1
+		beds := 4
+		baths := 3
+		year := 2022
+
+		got := applyPatch(bare, server.RealEstatePatchRequest{
+			Title:        strPtrT("Villa Belair Updated"),
+			EstateTypeId: &estateType,
+			IssuerId:     &issuerID,
+			Address: &server.RealEstateAddressPatch{
+				Street:      strPtrT("99 Avenue Monterey"),
+				PostalCode:  strPtrT("2163"),
+				CountryCode: strPtrT("LU"),
+			},
+			Specification: &server.RealEstateSpecificationInput{
+				SurfaceArea:    strPtrT("210.00"),
+				BedroomNumber:  &beds,
+				BathroomNumber: &baths,
+				BuildYear:      &year,
+				EnergyClass:    strPtrT("A"),
+				GesClass:       strPtrT("B"),
+			},
+			Configuration: &server.RealEstateConfigurationPatch{
+				TotalShares:            strPtrT("2500"),
+				PricePerShare:          strPtrT("120.00"),
+				CurrencyCode:           strPtrT("EUR"),
+				Yield:                  strPtrT("6.10"),
+				PaymentFrequency:       &freq,
+				PaymentFrequencyTypeId: &freqType,
+				PayoutWalletAddress:    strPtrT("0x3333333333333333333333333333333333333333"),
+			},
+		})
+		if got.Title != "Villa Belair Updated" || got.EstateTypeId != 2 || got.IssuerId != 11 {
+			t.Fatalf("top-level scalars not applied: %+v", got)
+		}
+		if got.Specification == nil || *got.Specification.SurfaceArea != "210.00" || *got.Specification.BedroomNumber != 4 {
+			t.Fatalf("specification not allocated/applied: %+v", got.Specification)
+		}
+		if got.Configuration == nil || got.Configuration.TotalShares != "2500" || got.Configuration.CurrencyCode != "EUR" ||
+			got.Configuration.PaymentFrequency != 4 || got.Configuration.PaymentFrequencyTypeId != 1 ||
+			got.Configuration.PayoutWalletAddress == nil || *got.Configuration.PayoutWalletAddress != "0x3333333333333333333333333333333333333333" {
+			t.Fatalf("configuration not allocated/applied: %+v", got.Configuration)
+		}
+	})
 }
 
 // A primary key collision comes from a sequence sitting behind its data, never

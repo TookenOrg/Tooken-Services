@@ -59,6 +59,7 @@ type orderFixture struct {
 	kycExpired   bool
 	activeWallet bool
 	tokenised    bool
+	withPayment  bool
 	shares       int
 }
 
@@ -68,6 +69,7 @@ func aPaidOrder() orderFixture {
 		kycStatus:    "verified",
 		activeWallet: true,
 		tokenised:    true,
+		withPayment:  true,
 		shares:       10,
 	}
 }
@@ -175,6 +177,7 @@ func (e *deliveryEnv) seed(t *testing.T, f orderFixture) seededOrder {
 	}
 
 	var orderID int64
+	amount := fmt.Sprintf("%.2f", float64(f.shares)*204.00)
 	if err := e.DB.QueryRow(`
 		INSERT INTO iss.issuance_orders
 			(user_id, asset_id, quantity, status_id, order_reference,
@@ -182,9 +185,19 @@ func (e *deliveryEnv) seed(t *testing.T, f orderFixture) seededOrder {
 		VALUES ($1, $2, $3, $4, $5, 204.00, 'EUR', $6, 0.00, $6, $7)
 		RETURNING id`,
 		userID, assetID, f.shares, f.statusID, orderRef,
-		fmt.Sprintf("%.2f", float64(f.shares)*204.00), seedHash,
+		amount, seedHash,
 	).Scan(&orderID); err != nil {
 		t.Fatalf("insert order: %v", err)
+	}
+
+	if f.withPayment {
+		if _, err := e.DB.Exec(`
+			INSERT INTO iss.issuance_order_payments (order_id, kind, provider, amount, currency_code, recorded_by_user_id)
+			VALUES ($1, 'PAYMENT', 'MANUAL', $2, 'EUR', $3)`,
+			orderID, amount, userID,
+		); err != nil {
+			t.Fatalf("insert manual payment: %v", err)
+		}
 	}
 
 	return seededOrder{

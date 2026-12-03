@@ -208,3 +208,16 @@ func TestRuntimeStopTimeoutsCoversConfiguredChainWait(t *testing.T) {
 		t.Fatalf("background timeout = %s, want 4m30s", got.background)
 	}
 }
+
+func TestGetCorsOrigins(t *testing.T) {
+	t.Setenv("CORS_ALLOWED_ORIGINS", "")
+	if got := getCorsOrigins(); len(got) != 0 {
+		t.Fatalf("getCorsOrigins(empty) = %v, want empty slice", got)
+	}
+
+	t.Setenv("CORS_ALLOWED_ORIGINS", "https://app.tooken.io,https://admin.tooken.io")
+	want := []string{"https://app.tooken.io", "https://admin.tooken.io"}
+	if got := getCorsOrigins(); !slices.Equal(got, want) {
+		t.Fatalf("getCorsOrigins(csv) = %v, want %v", got, want)
+	}
+}

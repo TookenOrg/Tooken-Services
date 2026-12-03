@@ -22,6 +22,7 @@ SET LOCAL statement_timeout = '2min';
 LOCK TABLE usr.users,
 usr.kyc_verification,
 blk.user_wallet,
+blk.wallet_challenge,
 blk.identity,
 ass.real_estate,
 ass.real_estate_address,
@@ -38,7 +39,10 @@ blk.token_transaction,
 blk.contract_instance,
 blk.contract_implementation,
 blk.contract_role,
-blk.eth_transaction IN ACCESS EXCLUSIVE MODE;
+blk.eth_transaction,
+blk.chain_cursor,
+blk.chain_event_quarantine,
+blk.escrow_surplus_refunds IN ACCESS EXCLUSIVE MODE;
 LOCK TABLE ass.issuer,
 blk.chains IN ACCESS SHARE MODE;
 CREATE TEMP TABLE _purge_expected ON COMMIT DROP AS
@@ -65,6 +69,7 @@ ass.real_estate_shares_config,
 ass.real_estate_specification,
 ass.real_estate,
 blk.identity,
+blk.wallet_challenge,
 blk.user_wallet,
 usr.kyc_verification,
 usr.users,
@@ -73,7 +78,10 @@ blk.token,
 blk.contract_instance,
 blk.contract_implementation,
 blk.contract_role,
-blk.eth_transaction CONTINUE IDENTITY RESTRICT;
+blk.eth_transaction,
+blk.chain_cursor,
+blk.chain_event_quarantine,
+blk.escrow_surplus_refunds CONTINUE IDENTITY RESTRICT;
 DO $$
 DECLARE
     expected RECORD;

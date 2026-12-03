@@ -122,6 +122,48 @@ func issuerStandsBehind(ctx context.Context, issuerID *int) (bool, error) {
 	return status == database.IssuerStatusActive, nil
 }
 
+// checkFundraisingPayoutWallet refuses to strip an asset currently open for
+// fundraising of its effective payout wallet (either by clearing the asset
+// override when the issuer has no default wallet, or by moving the asset onto
+// an issuer without a default wallet when no asset override is set).
+func checkFundraisingPayoutWallet(ctx context.Context, statusID int, current database.RealEstateDTO, after database.RealEstateWriteDTO) error {
+	return checkFundraisingPayoutWalletWithLookup(statusID, current, after, func(issuerID int) (database.IssuerDTO, error) {
+		return database.GetIssuerById(ctx, issuerID)
+	})
+}
+
+func checkFundraisingPayoutWalletWithLookup(
+	statusID int,
+	current database.RealEstateDTO,
+	after database.RealEstateWriteDTO,
+	lookupIssuer func(int) (database.IssuerDTO, error),
+) error {
+	if statusID != database.StatusFundraising || effectivePayoutWallet(current) == nil {
+		return nil
+	}
+
+	if after.SharesConfig != nil && after.SharesConfig.PayoutWalletAddress != nil {
+		return nil
+	}
+
+	if after.IssuerId != nil {
+		issuer, err := lookupIssuer(*after.IssuerId)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
+			return err
+		}
+		if issuer.WalletAddress != nil && strings.TrimSpace(*issuer.WalletAddress) != "" {
+			return nil
+		}
+	}
+
+	return missingFieldsConflict(
+		"an asset in fundraising cannot lose its payout wallet",
+		[]string{"configuration.payout_wallet_address"})
+}
+
 // checkIssuerAttachment guards the two conditions a write must satisfy when it
 // points an asset at a vehicle.
 //
@@ -147,11 +189,21 @@ func issuerStandsBehind(ctx context.Context, issuerID *int) (bool, error) {
 // is a deliberate gap: the invariant held here is the one on ENTRY. Taking such
 // assets off the market is wanted but not yet decided.
 func checkIssuerAttachment(ctx context.Context, statusID int, before, after database.RealEstateWriteDTO) error {
+	return checkIssuerAttachmentWithLookup(statusID, before, after, func(issuerID int) (int, error) {
+		return database.GetIssuerStatus(ctx, issuerID)
+	})
+}
+
+func checkIssuerAttachmentWithLookup(
+	statusID int,
+	before, after database.RealEstateWriteDTO,
+	lookupStatus func(int) (int, error),
+) error {
 	if samePtrInt(before.IssuerId, after.IssuerId) || after.IssuerId == nil {
 		return nil
 	}
 
-	status, err := database.GetIssuerStatus(ctx, *after.IssuerId)
+	status, err := lookupStatus(*after.IssuerId)
 	if err != nil {
 		// The foreign key makes a dangling issuer_id impossible; if the row
 		// vanished anyway, the write itself fails on it and says so, which is a
@@ -325,6 +377,17 @@ func (s *Service) afterLostPublishRace(ctx context.Context, id int) (server.Real
 	if state.StatusId == database.StatusPublished {
 		return s.GetRealEstateById(ctx, id, true)
 	}
+	if state.StatusId < database.StatusPublished {
+		current, readErr := database.GetRealEstateById(ctx, id, true)
+		if readErr == nil {
+			if in, dtoErr := toWriteDTO(toWriteRequest(current), writePatch); dtoErr == nil {
+				if standing, stErr := issuerStandsBehind(ctx, in.IssuerId); stErr == nil && !standing {
+					return server.RealEstate{}, conflict(
+						"the issuer of this asset is not active; activate it before publishing")
+				}
+			}
+		}
+	}
 	return server.RealEstate{}, conflict(
 		"an asset currently published cannot be published again")
 }
@@ -382,6 +445,12 @@ func (s *Service) OpenFundraisingRealEstate(ctx context.Context, id int) (server
 			"the issuer of this asset is not active; activate it before opening the fundraising")
 	}
 
+	if effectivePayoutWallet(current) == nil {
+		return server.RealEstate{}, missingFieldsConflict(
+			"this asset has no payout wallet configured on the asset or its issuer",
+			[]string{"configuration.payout_wallet_address"})
+	}
+
 	if err := database.OpenFundraisingRealEstate(ctx, id); err != nil {
 		if !errors.Is(err, sql.ErrNoRows) {
 			return server.RealEstate{}, translateWriteError(err)
@@ -410,6 +479,23 @@ func (s *Service) afterLostFundraisingRace(ctx context.Context, id int) (server.
 	}
 	if state.StatusId == database.StatusFundraising {
 		return s.GetRealEstateById(ctx, id, true)
+	}
+	if state.StatusId == database.StatusPublished {
+		current, readErr := database.GetRealEstateById(ctx, id, true)
+		if readErr == nil {
+			in, dtoErr := toWriteDTO(toWriteRequest(current), writePatch)
+			if dtoErr == nil {
+				if standing, stErr := issuerStandsBehind(ctx, in.IssuerId); stErr == nil && !standing {
+					return server.RealEstate{}, conflict(
+						"the issuer of this asset is not active; activate it before opening the fundraising")
+				}
+			}
+			if effectivePayoutWallet(current) == nil {
+				return server.RealEstate{}, missingFieldsConflict(
+					"this asset has no payout wallet configured on the asset or its issuer",
+					[]string{"configuration.payout_wallet_address"})
+			}
+		}
 	}
 	return server.RealEstate{}, conflict(
 		"the asset changed while its fundraising was being opened and is no longer published")

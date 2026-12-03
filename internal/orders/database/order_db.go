@@ -50,7 +50,13 @@ SELECT
 	ord.fee_amount,
 	ord.amount_due,
 	ord.reservation_expires_at,
-	ord.delivery_tx_hash
+	ord.delivery_tx_hash,
+	ord.payout_wallet_address,
+	pay.provider,
+	pay.tx_hash,
+	ord.refund_tx_hash,
+	ord.reversal_tx_hash,
+	ord.refund_reason
 FROM iss.issuance_orders ord
 CROSS JOIN LATERAL (
      SELECT CASE
@@ -60,6 +66,7 @@ CROSS JOIN LATERAL (
  ) shown
  LEFT JOIN iss.issuance_order_statuses sts ON sts.id = shown.status_id
  LEFT JOIN ass.real_estate ass ON ass.id = ord.asset_id
+ LEFT JOIN iss.issuance_order_payments pay ON pay.order_id = ord.id AND pay.kind = 'PAYMENT'
      %s
 `
 
@@ -70,11 +77,17 @@ func scanIssuanceOrder(scanner interface {
 	var e server.IssuanceOrder
 
 	var (
-		title     *string
-		isFinal   *bool
-		amounts   [5]sql.NullString // unit_price, currency_code, gross, fee, due
-		expiresAt sql.NullTime
-		txHash    sql.NullString
+		title           *string
+		isFinal         *bool
+		amounts         [5]sql.NullString // unit_price, currency_code, gross, fee, due
+		expiresAt       sql.NullTime
+		txHash          sql.NullString
+		payoutWallet    sql.NullString
+		paymentProvider sql.NullString
+		paymentTxHash   sql.NullString
+		refundTxHash    sql.NullString
+		reversalTxHash  sql.NullString
+		refundReason    sql.NullString
 	)
 
 	err := scanner.Scan(
@@ -93,6 +106,12 @@ func scanIssuanceOrder(scanner interface {
 		&amounts[0], &amounts[1], &amounts[2], &amounts[3], &amounts[4],
 		&expiresAt,
 		&txHash,
+		&payoutWallet,
+		&paymentProvider,
+		&paymentTxHash,
+		&refundTxHash,
+		&reversalTxHash,
+		&refundReason,
 	)
 	if err != nil {
 		return e, err
@@ -113,6 +132,24 @@ func scanIssuanceOrder(scanner interface {
 	}
 	if txHash.Valid {
 		e.DeliveryTxHash = &txHash.String
+	}
+	if payoutWallet.Valid {
+		e.PayoutWalletAddress = &payoutWallet.String
+	}
+	if paymentProvider.Valid {
+		e.PaymentProvider = &paymentProvider.String
+	}
+	if paymentTxHash.Valid {
+		e.PaymentTxHash = &paymentTxHash.String
+	}
+	if refundTxHash.Valid {
+		e.RefundTxHash = &refundTxHash.String
+	}
+	if reversalTxHash.Valid {
+		e.ReversalTxHash = &reversalTxHash.String
+	}
+	if refundReason.Valid {
+		e.RefundReason = &refundReason.String
 	}
 
 	return e, nil

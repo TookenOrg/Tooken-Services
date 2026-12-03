@@ -106,6 +106,7 @@ type RealEstateSharesConfigDTO struct {
 	MgmtFeeRate              decimal.NullDecimal
 	ExitFeeRate              decimal.NullDecimal
 	MaxSharesPerInvestor     decimal.NullDecimal
+	PayoutWalletAddress      *string
 }
 
 // RealEstateAddressDTO maps ass.real_estate_address (1-1).
@@ -134,6 +135,7 @@ type RealEstateIssuerDTO struct {
 	RegistrationNumber *string
 	CountryCode        string
 	LeiCode            *string
+	WalletAddress      *string
 	StatusId           int
 	StatusCode         string
 }

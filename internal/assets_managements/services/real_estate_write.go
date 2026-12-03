@@ -155,6 +155,10 @@ func (s *Service) CreateRealEstate(ctx context.Context, req server.RealEstateWri
 
 	id, err := database.CreateRealEstate(ctx, in, status)
 	if err != nil {
+		if errors.Is(err, database.ErrIssuerDissolved) {
+			return server.RealEstate{}, conflict(
+				"this issuer is dissolved and can no longer carry an asset")
+		}
 		return server.RealEstate{}, translateWriteError(err)
 	}
 
@@ -163,69 +167,69 @@ func (s *Service) CreateRealEstate(ctx context.Context, req server.RealEstateWri
 
 // PatchRealEstate applies a partial update.
 //
-// The current asset is read, the patch is laid over it, and the RESULT is
-// validated as a whole. Validating only the fields that changed would let a
-// patch produce a state a create would have refused — lowering a maximum below
-// an untouched minimum, for instance.
+// The current asset is read inside the database lock transaction after locking
+// the issuer(s) and the asset row in canonical order, the patch is laid over
+// it, and the RESULT is validated as a whole on fresh READ COMMITTED snapshots.
+// Validating only the fields that changed would let a patch produce a state a
+// create would have refused — lowering a maximum below an untouched minimum,
+// for instance.
 //
 // The merged asset is then written by the same code path as a create, so there
 // is a single definition of what a stored asset looks like.
 func (s *Service) PatchRealEstate(ctx context.Context, id int, patch server.RealEstatePatchRequest) (server.RealEstate, error) {
-	current, err := database.GetRealEstateById(ctx, id, true)
+	err := database.UpdateRealEstateChecked(
+		ctx,
+		id,
+		patch.IssuerId,
+		func(current database.RealEstateDTO, state database.RealEstateGuardStateDTO, getIssuer func(int) (database.IssuerDTO, error)) (database.RealEstateWriteDTO, error) {
+			stored := toWriteRequest(current)
+			merged := applyPatch(stored, patch)
+
+			// An asset stored before this endpoint existed may carry no address. A
+			// patch must still be able to fix its title, so the address is only
+			// demanded when the merged request actually contains one.
+			in, err := toWriteDTO(merged, writePatch)
+			if err != nil {
+				return database.RealEstateWriteDTO{}, err
+			}
+
+			if err := checkSharesConfigChange(state, in.SharesConfig); err != nil {
+				return database.RealEstateWriteDTO{}, err
+			}
+
+			// The stored asset is converted with the same rules as the merged one, so
+			// the comparison of what is missing before and after is meaningful.
+			was, err := toWriteDTO(stored, writePatch)
+			if err != nil {
+				return database.RealEstateWriteDTO{}, err
+			}
+
+			if err := checkStillPublishable(state.StatusId, was, in); err != nil {
+				return database.RealEstateWriteDTO{}, err
+			}
+
+			if err := checkTitleChange(state, was, in); err != nil {
+				return database.RealEstateWriteDTO{}, err
+			}
+
+			if err := checkIssuerAttachmentWithLookup(state.StatusId, was, in, func(issuerID int) (int, error) {
+				issuer, lookupErr := getIssuer(issuerID)
+				if lookupErr != nil {
+					return 0, lookupErr
+				}
+				return issuer.StatusId, nil
+			}); err != nil {
+				return database.RealEstateWriteDTO{}, err
+			}
+
+			if err := checkFundraisingPayoutWalletWithLookup(state.StatusId, current, in, getIssuer); err != nil {
+				return database.RealEstateWriteDTO{}, err
+			}
+
+			return in, nil
+		},
+	)
 	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return server.RealEstate{}, ErrRealEstateNotFound
-		}
-		return server.RealEstate{}, err
-	}
-
-	stored := toWriteRequest(current)
-	merged := applyPatch(stored, patch)
-
-	// An asset stored before this endpoint existed may carry no address. A
-	// patch must still be able to fix its title, so the address is only
-	// demanded when the merged request actually contains one.
-	in, err := toWriteDTO(merged, writePatch)
-	if err != nil {
-		return server.RealEstate{}, err
-	}
-
-	state, err := database.GetRealEstateGuardState(ctx, id)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return server.RealEstate{}, ErrRealEstateNotFound
-		}
-		return server.RealEstate{}, err
-	}
-
-	if state.Deleted {
-		return server.RealEstate{}, ErrRealEstateNotFound
-	}
-
-	if err := checkSharesConfigChange(state, in.SharesConfig); err != nil {
-		return server.RealEstate{}, err
-	}
-
-	// The stored asset is converted with the same rules as the merged one, so
-	// the comparison of what is missing before and after is meaningful.
-	was, err := toWriteDTO(stored, writePatch)
-	if err != nil {
-		return server.RealEstate{}, err
-	}
-
-	if err := checkStillPublishable(state.StatusId, was, in); err != nil {
-		return server.RealEstate{}, err
-	}
-
-	if err := checkTitleChange(state, was, in); err != nil {
-		return server.RealEstate{}, err
-	}
-
-	if err := checkIssuerAttachment(ctx, state.StatusId, was, in); err != nil {
-		return server.RealEstate{}, err
-	}
-
-	if err := database.UpdateRealEstate(ctx, id, in); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return server.RealEstate{}, ErrRealEstateNotFound
 		}
@@ -302,6 +306,7 @@ func toWriteRequest(dto database.RealEstateDTO) server.RealEstateWriteRequest {
 			MgmtFeeRate:            nullDecimalToString(c.MgmtFeeRate),
 			ExitFeeRate:            nullDecimalToString(c.ExitFeeRate),
 			CompartmentRef:         c.CompartmentRef,
+			PayoutWalletAddress:    c.PayoutWalletAddress,
 			MaxSharesPerInvestor:   nullDecimalToString(c.MaxSharesPerInvestor),
 		}
 		if c.TotalShares.Valid {
@@ -441,6 +446,7 @@ func applyPatch(current server.RealEstateWriteRequest, patch server.RealEstatePa
 		setIfPresent(&target.MgmtFeeRate, c.MgmtFeeRate)
 		setIfPresent(&target.ExitFeeRate, c.ExitFeeRate)
 		setIfPresent(&target.CompartmentRef, c.CompartmentRef)
+		setIfPresent(&target.PayoutWalletAddress, c.PayoutWalletAddress)
 	}
 
 	// A gallery is a list: there is no field to merge item by item, and the
@@ -482,6 +488,10 @@ func (s *Service) DeleteRealEstate(ctx context.Context, id int) error {
 
 	if err := database.SoftDeleteRealEstate(ctx, id); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
+			latest, readErr := database.GetRealEstateGuardState(ctx, id)
+			if readErr == nil && !latest.Deleted && latest.TokenId != nil {
+				return conflict("this asset is tokenized and cannot be deleted")
+			}
 			return ErrRealEstateNotFound
 		}
 		return err
@@ -574,6 +584,9 @@ func translateWriteError(err error) error {
 		}
 		return conflict("this value is already used (%s)", pqErr.Constraint)
 	case "check_violation":
+		if pqErr.Constraint == "real_estate_shares_config_payout_wallet_ck" {
+			return invalid("configuration.payout_wallet_address must be a non-zero 0x-prefixed EVM address")
+		}
 		return invalid("a value is out of the range allowed by the database (%s)", pqErr.Constraint)
 	case "string_data_right_truncation":
 		// The service checks the lengths it knows about; this catches the
@@ -859,8 +872,15 @@ func toSpecificationWriteDTO(s server.RealEstateSpecificationInput) (database.Re
 }
 
 func toSharesConfigWriteDTO(c server.RealEstateConfigurationInput, mode writeMode) (database.RealEstateSharesConfigWriteDTO, error) {
+	payoutWallet, reason, ok := normalizeOptionalEVMAddress(c.PayoutWalletAddress)
+	if !ok {
+		return database.RealEstateSharesConfigWriteDTO{}, invalid(
+			"configuration.payout_wallet_address %s, got %q", reason, *c.PayoutWalletAddress)
+	}
+
 	out := database.RealEstateSharesConfigWriteDTO{
-		CompartmentRef: trimmedPtr(c.CompartmentRef),
+		CompartmentRef:      trimmedPtr(c.CompartmentRef),
+		PayoutWalletAddress: payoutWallet,
 	}
 
 	totalShares, err := decimal.NewFromString(strings.TrimSpace(c.TotalShares))

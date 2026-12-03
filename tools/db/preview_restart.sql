@@ -17,6 +17,10 @@ SELECT 'user_wallets',
     count(*)
 FROM blk.user_wallet
 UNION ALL
+SELECT 'wallet_challenges',
+    count(*)
+FROM blk.wallet_challenge
+UNION ALL
 SELECT 'kyc_verifications',
     count(*)
 FROM usr.kyc_verification
@@ -72,6 +76,18 @@ UNION ALL
 SELECT 'chain_transaction_logs',
     count(*)
 FROM blk.eth_transaction
+UNION ALL
+SELECT 'chain_cursors',
+    count(*)
+FROM blk.chain_cursor
+UNION ALL
+SELECT 'chain_event_quarantine',
+    count(*)
+FROM blk.chain_event_quarantine
+UNION ALL
+SELECT 'escrow_surplus_refunds',
+    count(*)
+FROM blk.escrow_surplus_refunds
 UNION ALL
 SELECT 'preserved_issuers',
     count(*)

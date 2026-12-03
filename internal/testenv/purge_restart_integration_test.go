@@ -50,6 +50,12 @@ func TestPurgeAndPreviewRestartScripts(t *testing.T) {
 			(1, '0x1111111111111111111111111111111111111111'),
 			(3, '0x3333333333333333333333333333333333333333');
 
+		INSERT INTO blk.wallet_challenge (user_id, wallet_address, nonce, message, expires_at)
+		VALUES (3, '0x3333333333333333333333333333333333333333', '0x' || repeat('f', 64), 'challenge', now() + interval '10 minutes');
+
+		INSERT INTO blk.chain_cursor (cursor_name, chain_id, contract_address, last_block)
+		VALUES ('dvp_escrow', 31337, '0x9999999999999999999999999999999999999999', 42);
+
 		INSERT INTO blk.identity (user_id, wallet_id, address, tx_hash)
 		VALUES (3, 2, '0x4444444444444444444444444444444444444444', '0x' || repeat('a', 64));
 
@@ -152,6 +158,7 @@ func TestPurgeAndPreviewRestartScripts(t *testing.T) {
 		"usr.users",
 		"usr.kyc_verification",
 		"blk.user_wallet",
+		"blk.wallet_challenge",
 		"blk.identity",
 		"ass.real_estate",
 		"ass.real_estate_address",
@@ -169,6 +176,7 @@ func TestPurgeAndPreviewRestartScripts(t *testing.T) {
 		"blk.contract_implementation",
 		"blk.contract_role",
 		"blk.eth_transaction",
+		"blk.chain_cursor",
 	}
 	for _, table := range purgedTables {
 		if got := count(table); got != 0 {
@@ -179,8 +187,8 @@ func TestPurgeAndPreviewRestartScripts(t *testing.T) {
 	if got := count("ass.issuer"); got != 1 {
 		t.Errorf("after purge ass.issuer has %d row(s), want 1", got)
 	}
-	if got := count("blk.chains"); got != 1 {
-		t.Errorf("after purge blk.chains has %d row(s), want 1", got)
+	if got := count("blk.chains"); got != 3 {
+		t.Errorf("after purge blk.chains has %d row(s), want 3", got)
 	}
 	if got := count("ass.real_estate_status"); got == 0 {
 		t.Error("reference table ass.real_estate_status was emptied")

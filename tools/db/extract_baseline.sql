@@ -260,6 +260,16 @@ WITH ns AS (
 
     UNION ALL
 
+    SELECT 12, 'blk', 'chains',
+           string_agg(
+               format('INSERT INTO blk.chains (id, name, network, is_evm, rpc_url, explorer_url, native_symbol) VALUES (%s, %L, %L, %L, NULL, %L, %L) ON CONFLICT (id) DO NOTHING;',
+                      s.id, s.name, s.network, s.is_evm, s.explorer_url, s.native_symbol),
+               E'\n' ORDER BY s.id)
+    FROM blk.chains s
+    WHERE s.id IN (8453, 84532)
+
+    UNION ALL
+
     -- Sequences, put back where the rows above left them.
     --
     -- The reference tables above are inserted with explicit ids, which does not

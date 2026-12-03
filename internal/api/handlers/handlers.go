@@ -41,17 +41,31 @@ type Handler struct {
 	trexInitSvc     trexInitializer
 	trexInitEnabled bool
 	paymentsSvc     *paymentsService.Service
+	paymentCoord    dvpPaymentCoordinator
 	authSvc         *authService.Service
 	userSvc         *usersService.Service
 	realEstateSvc   *assetsService.Service
 	orderSvc        *ordersService.Service
+	dvpOrders       dvpOrderManager
 	deliverySvc     orderDeliverer
+	escrowRefundSvc escrowRefunder
+	walletSvc       walletLinker
+	dvpRelayer      dvpPaymentRelayer
+	dvpWatcher      *blockchainService.DvPWatcher
 
 	// background counts the jobs a request started and left running after
 	// its answer: deployments, burns, deliveries. Start them with
 	// startBackground, never with a bare go statement, or neither
 	// WaitBackground nor CloseAndWait can see them.
 	background sync.WaitGroup
+
+	// workers tracks long-lived background loops (DvP event watcher and order
+	// expiration sweeper) so WaitBackground stays scoped to request jobs while
+	// CloseAndWait stops daemons cleanly before draining deliveries.
+	workerMu       sync.Mutex
+	workerCancel   context.CancelFunc
+	workersStarted bool
+	workers        sync.WaitGroup
 
 	// closed is set by CloseAndWait, under closing: from then on no job
 	// starts, which is what makes waiting for the running ones safe.
@@ -69,9 +83,36 @@ func (h *Handler) startBackground(what string, job func()) {
 	defer h.closing.Unlock()
 
 	if h.closed {
-		logger.LogError("❌ Not started, the server is shutting down: %s", what)
+		_ = logger.LogError("❌ Not started, the server is shutting down: %s", what)
 		return
 	}
+	h.background.Go(job)
+}
+
+// acquireOperationSlot registers a synchronous on-chain HTTP mutation on the
+// handler drain WaitGroup so graceful shutdown waits for in-flight chain and
+// database work even if the 15-second HTTP request timeout closes the socket.
+// When shutdown has already started, ok is false and the handler must reject
+// the request with 503 Service Unavailable.
+func (h *Handler) acquireOperationSlot() (release func(), ok bool) {
+	h.closing.Lock()
+	defer h.closing.Unlock()
+
+	if h.closed {
+		return nil, false
+	}
+	h.background.Add(1)
+	var once sync.Once
+	return func() {
+		once.Do(h.background.Done)
+	}, true
+}
+
+// startContinuation schedules follow-up work (such as post-deposit settlement
+// or automatic refund) from inside a handler that already holds an active
+// operation slot, so an already-committed deposit is never dropped if shutdown
+// began while the synchronous request was running.
+func (h *Handler) startContinuation(job func()) {
 	h.background.Go(job)
 }
 
@@ -100,6 +141,8 @@ func (h *Handler) WaitBackground() {
 // rather than missed by the wait. It is meant to be called once; the handler
 // starts no job afterwards.
 func (h *Handler) CloseAndWait() {
+	h.StopWorkers()
+
 	h.closing.Lock()
 	h.closed = true
 	h.closing.Unlock()
@@ -122,18 +165,28 @@ func NewHandler() *Handler {
 	}
 
 	realEstateSvc := assetsService.NewService(blockchainSvc)
+	paymentsSvc := paymentsService.NewService()
+	orderSvc := ordersService.NewService().WithChainLifecycle(blockchainSvc)
+	delSvc := deliveryService.NewService(blockchainSvc).WithEscrowSettler(blockchainSvc)
 
-	return &Handler{
+	h := &Handler{
 		blockchainSvc:   blockchainSvc,
 		trexInitSvc:     blockchainSvc,
 		trexInitEnabled: trexInitSetting == "true",
-		paymentsSvc:     paymentsService.NewService(),
+		paymentsSvc:     paymentsSvc,
+		paymentCoord:    paymentsSvc,
 		authSvc:         authService.NewService(),
 		realEstateSvc:   realEstateSvc,
-		orderSvc:        ordersService.NewService(),
+		orderSvc:        orderSvc,
+		dvpOrders:       orderSvc,
 		userSvc:         usersService.NewServiceWithDependencies(blockchainSvc, realEstateSvc),
-		deliverySvc:     deliveryService.NewService(blockchainSvc),
+		deliverySvc:     delSvc,
+		escrowRefundSvc: delSvc,
+		walletSvc:       blockchainSvc,
+		dvpRelayer:      blockchainSvc,
 	}
+	h.dvpWatcher = blockchainService.NewDvPWatcher(h)
+	return h
 }
 
 func (h *Handler) GetHealth(gCtx *gin.Context) {

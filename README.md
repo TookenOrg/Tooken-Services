@@ -82,9 +82,11 @@ Compose reads these variables from your shell or from a `.env` file next to
 | `GIN_MODE` | `release` | `debug` also prints the route table and Gin's warnings at startup |
 | `LOG_TRACE` | `false` | `true` adds trace logs |
 | `ORDER_RESERVATION_TTL` | `15m` | How long an unpaid order holds its shares |
-| `TREX_INIT_ENABLED` | `false` | Exactly `true` enables the five platform initialization routes |
+| `TREX_INIT_ENABLED` | `false` | Exactly `true` enables the six platform initialization routes |
 | `ETH_MIN_TIP_GWEI` | `1` | Minimum priority fee of the transactions |
 | `ETH_TX_WAIT` | `5m` | How long to wait for a transaction to be mined |
+| `ETH_CONFIRMATIONS` | `2` | Block confirmations required before the DvP event watcher processes a block |
+| `ETH_WATCHER_START_BLOCK` | *(unset)* | Optional block number override for initial DvP event watcher catch-up |
 
 For example, if port 8080 is taken on your machine:
 

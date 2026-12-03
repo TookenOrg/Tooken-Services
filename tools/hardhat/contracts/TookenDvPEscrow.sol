@@ -120,6 +120,7 @@ contract TookenDvPEscrow is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
     event PaymentTokenAllowed(address indexed token, bool allowed);
 
     error ZeroAddress();
+    error InvalidRecipient();
     error InvalidQuote();
     error InvalidQuoteSignature();
     error AuthNonceMismatch();
@@ -160,6 +161,9 @@ contract TookenDvPEscrow is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
         if (initialOperator == address(0)) {
             revert ZeroAddress();
         }
+        if (initialFeeTreasury == address(this)) {
+            revert InvalidRecipient();
+        }
         operator = initialOperator;
         feeTreasury = initialFeeTreasury;
 
@@ -179,6 +183,9 @@ contract TookenDvPEscrow is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
 
     /// @notice Updates the platform fee treasury address (setting zero disables positive-fee quotes).
     function setFeeTreasury(address newTreasury) external onlyOwner {
+        if (newTreasury == address(this)) {
+            revert InvalidRecipient();
+        }
         address previousTreasury = feeTreasury;
         feeTreasury = newTreasury;
         emit FeeTreasuryUpdated(previousTreasury, newTreasury);
@@ -368,6 +375,9 @@ contract TookenDvPEscrow is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
             quote.grossAmount == 0
         ) {
             revert InvalidQuote();
+        }
+        if (quote.payer == address(this) || quote.payoutWallet == address(this)) {
+            revert InvalidRecipient();
         }
         if (_deposits[quote.orderKey].status != DepositStatus.NONE) {
             revert DepositAlreadyExists(quote.orderKey);

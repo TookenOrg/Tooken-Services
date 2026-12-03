@@ -82,7 +82,16 @@ func PlaceIssuanceOrder(ctx context.Context, in PlaceOrderDTO) (placed PlacedOrd
 			return err
 		}
 
-		// 4 - KYC of in.UserID must be "verified"
+		// 4 - Serialize against per-user wallet rotations under READ COMMITTED,
+		// then verify KYC of in.UserID is "verified".
+		var lockedUserID int
+		if err := tx.QueryRowContext(ctx, `SELECT id FROM usr.users WHERE id = $1 FOR UPDATE`, in.UserID).Scan(&lockedUserID); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrOrderInvestorNotEligible
+			}
+			return fmt.Errorf("check KYC of investor %d: %w", in.UserID, err)
+		}
+
 		kycVerified, err := usrDb.CheckKYCisVerified(ctx, tx, in.UserID)
 		if err != nil {
 			return err
@@ -109,7 +118,7 @@ func PlaceIssuanceOrder(ctx context.Context, in PlaceOrderDTO) (placed PlacedOrd
 		price := pricing.PriceOrder(int64(in.Quantity), asset.PricePerShare, entryFeeRate)
 
 		// 7 - Insert the order, directly in AWAITING_PAYMENT.
-		orderID, err := insertOrder(ctx, tx, in, asset.CurrencyCode, price)
+		orderID, err := insertOrder(ctx, tx, in, asset.CurrencyCode, asset.EffectivePayoutWalletAddress, price)
 		if err != nil {
 			return err
 		}
@@ -235,21 +244,21 @@ func isUniqueViolation(err error, constraint string) bool {
 // Both dates come from the database clock: created_at by default,
 // reservation_expires_at from now() of the same transaction, so the CHECK
 // reservation_expires_at > created_at holds by construction.
-func insertOrder(ctx context.Context, tx *sql.Tx, in PlaceOrderDTO, currencyCode string, price pricing.PricedOrder) (orderID int64, err error) {
+func insertOrder(ctx context.Context, tx *sql.Tx, in PlaceOrderDTO, currencyCode string, payoutWallet sql.NullString, price pricing.PricedOrder) (orderID int64, err error) {
 	const query = `
 INSERT INTO iss.issuance_orders (
     user_id, asset_id, quantity, status_id, order_reference, idempotency_key,
     unit_price, currency_code, gross_amount, fee_amount, amount_due,
-    reservation_expires_at
+    reservation_expires_at, payout_wallet_address
 )
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, now() + make_interval(secs => $12))
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, now() + make_interval(secs => $12), $13)
 RETURNING id
 `
 
 	err = tx.QueryRowContext(ctx, query,
 		in.UserID, in.RealEstateID, in.Quantity, statusAwaitingPayment, in.OrderReference, in.IdempotencyKey,
 		price.UnitPrice, currencyCode, price.GrossAmount, price.FeeAmount, price.AmountDue,
-		in.ReservationTTL.Seconds(),
+		in.ReservationTTL.Seconds(), payoutWallet,
 	).Scan(&orderID)
 	if err != nil {
 		if isDuplicateReferenceErr(err) {

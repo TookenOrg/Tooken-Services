@@ -30,6 +30,9 @@ var (
 	ErrStakeLimit             = database.ErrOrderStakeLimit          // 409
 	ErrInvestorNotEligible    = database.ErrOrderInvestorNotEligible // 403
 	ErrIdempotencyKeyReused   = database.ErrOrderIdempotencyKeyReuse // 422
+
+	dbPlaceIssuanceOrder = database.PlaceIssuanceOrder
+	dbListIssuanceOrders = database.ListIssuanceOrders
 )
 
 // defaultReservationTTL is how long an unpaid order holds its shares when
@@ -84,7 +87,7 @@ func (s *Service) CreateIssuanceOrder(ctx context.Context, req server.CreateIssu
 				return genErr
 			}
 			var placeErr error
-			placed, placeErr = database.PlaceIssuanceOrder(ctx, database.PlaceOrderDTO{
+			placed, placeErr = dbPlaceIssuanceOrder(ctx, database.PlaceOrderDTO{
 				UserID:         userId,
 				RealEstateID:   req.RealEstateId,
 				Quantity:       req.Quantity,
@@ -112,7 +115,7 @@ func (s *Service) CreateIssuanceOrder(ctx context.Context, req server.CreateIssu
 	// 3 - Answer with the order as the database holds it: amounts, fees,
 	// dates from its clock. On a replay it is the existing order, as it is
 	// now, not the reference generated for this call.
-	order, err = database.GetIssuanceOrderByRef(ctx, placed.OrderReference, false, userId)
+	order, err = dbGetIssuanceOrderByRef(ctx, placed.OrderReference, false, userId)
 	if err != nil {
 		// The order is committed: a retry with the same key replays it.
 		err = fmt.Errorf("read placed order %s: %w", placed.OrderReference, err)
@@ -124,11 +127,11 @@ func (s *Service) CreateIssuanceOrder(ctx context.Context, req server.CreateIssu
 }
 
 func (s *Service) ListIssuanceOrders(ctx context.Context, isStaff bool, userID int) (orders []server.IssuanceOrder, err error) {
-	return database.ListIssuanceOrders(ctx, isStaff, userID)
+	return dbListIssuanceOrders(ctx, isStaff, userID)
 }
 
 func (s *Service) FetchIssuanceOrder(ctx context.Context, orderRef string, isStaff bool, userID int) (order server.IssuanceOrder, err error) {
-	order, err = database.GetIssuanceOrderByRef(ctx, orderRef, isStaff, userID)
+	order, err = dbGetIssuanceOrderByRef(ctx, orderRef, isStaff, userID)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = ErrOrderNotFound
 		return

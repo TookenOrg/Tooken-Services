@@ -126,15 +126,25 @@ func seedDeliveryOrder(ctx context.Context, t *testing.T, env *chainDBEnv,
 	}
 
 	orderRef := fmt.Sprintf("ISS-E2E-%d", unique)
-	if _, err := env.DB.Exec(`
+	amount := fmt.Sprintf("%.2f", float64(shares)*204.00)
+	var orderID int64
+	if err := env.DB.QueryRow(`
 		INSERT INTO iss.issuance_orders
 			(user_id, asset_id, quantity, status_id, order_reference,
 			 unit_price, currency_code, gross_amount, fee_amount, amount_due)
-		VALUES ($1, $2, $3, $4, $5, 204.00, 'EUR', $6, 0.00, $6)`,
+		VALUES ($1, $2, $3, $4, $5, 204.00, 'EUR', $6, 0.00, $6)
+		RETURNING id`,
 		userID, assetID, shares, int(server.IssuanceOrderStatusIdPaymentConfirmed),
-		orderRef, fmt.Sprintf("%.2f", float64(shares)*204.00),
-	); err != nil {
+		orderRef, amount,
+	).Scan(&orderID); err != nil {
 		t.Fatalf("insert order: %v", err)
+	}
+	if _, err := env.DB.Exec(`
+		INSERT INTO iss.issuance_order_payments (order_id, kind, provider, amount, currency_code, recorded_by_user_id)
+		VALUES ($1, 'PAYMENT', 'MANUAL', $2, 'EUR', $3)`,
+		orderID, amount, userID,
+	); err != nil {
+		t.Fatalf("insert manual payment: %v", err)
 	}
 
 	return deliveryScene{env: env, suite: suite, orderRef: orderRef, wallet: wallet, shares: shares}

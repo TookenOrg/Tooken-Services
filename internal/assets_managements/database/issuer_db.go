@@ -4,9 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/TookenOrg/tooken-services/internal/globals"
+	"github.com/TookenOrg/tooken-services/internal/utils"
 )
 
 // Read and write side of ass.issuer, the legal vehicle a token represents
@@ -39,6 +41,7 @@ type IssuerDTO struct {
 	RegistrationNumber *string
 	CountryCode        string
 	LeiCode            *string
+	WalletAddress      *string
 	StatusId           int
 	StatusCode         string
 	RealEstateCount    int
@@ -48,35 +51,38 @@ type IssuerDTO struct {
 
 // IssuerWriteDTO is an issuer as accepted by a write.
 //
-// The three optional columns are pointers: nil is a NULL, never an empty
-// string. `lei_code CHAR(20)` would pad "" to twenty spaces and then fail its
-// own CHECK, so the distinction is not cosmetic.
+// The optional columns are pointers: nil is a NULL, never an empty string.
+// `lei_code CHAR(20)` would pad "" to twenty spaces and then fail its own
+// CHECK, so the distinction is not cosmetic.
 type IssuerWriteDTO struct {
 	Name               string
 	LegalForm          string
 	RegistrationNumber *string
 	CountryCode        string
 	LeiCode            *string
+	WalletAddress      *string
 	StatusId           int
 }
 
 // IssuerGuardStateDTO is what a business rule needs before changing an issuer.
 //
-// The two counts are distinct on purpose: assets merely attached to an issuer
-// forbid dissolving it, while assets visible to investors additionally forbid
-// suspending it — an offer must not outlive the vehicle standing behind it.
+// The counts are distinct on purpose: assets merely attached to an issuer
+// forbid dissolving it, assets visible to investors additionally forbid
+// suspending it, and assets currently raising funds without an asset-level
+// payout override forbid clearing the issuer's default wallet.
 type IssuerGuardStateDTO struct {
-	Id             int
-	StatusId       int
-	AttachedCount  int
-	PublishedCount int
+	Id                              int
+	StatusId                        int
+	AttachedCount                   int
+	PublishedCount                  int
+	FundraisingWithoutOverrideCount int
 }
 
 // issuerSelect is shared by the list and the detail so the two can never
 // disagree on what an issuer is.
 const issuerSelect = `
 SELECT i.id, i.name, i.legal_form, i.registration_number,
-       i.country_code, i.lei_code, i.status_id, ist.code,
+       i.country_code, i.lei_code, i.wallet_address, i.status_id, ist.code,
        COALESCE(re.attached, 0)::int AS real_estate_count,
        i.created_at, i.updated_at
 FROM ass.issuer i
@@ -95,7 +101,7 @@ func scanIssuer(scan func(dest ...any) error) (IssuerDTO, error) {
 	var i IssuerDTO
 	err := scan(
 		&i.Id, &i.Name, &i.LegalForm, &i.RegistrationNumber,
-		&i.CountryCode, &i.LeiCode, &i.StatusId, &i.StatusCode,
+		&i.CountryCode, &i.LeiCode, &i.WalletAddress, &i.StatusId, &i.StatusCode,
 		&i.RealEstateCount, &i.CreatedAt, &i.UpdatedAt,
 	)
 
@@ -129,7 +135,11 @@ func GetIssuers(ctx context.Context) ([]IssuerDTO, error) {
 // GetIssuerById reports sql.ErrNoRows when there is no such issuer, so the
 // caller can answer 404 without a second round trip.
 func GetIssuerById(ctx context.Context, id int) (IssuerDTO, error) {
-	row := globals.DB.QueryRowContext(ctx, issuerSelect+"WHERE i.id = $1", id)
+	return getIssuerByIdQ(ctx, globals.DB, id)
+}
+
+func getIssuerByIdQ(ctx context.Context, q rowQueryer, id int) (IssuerDTO, error) {
+	row := q.QueryRowContext(ctx, issuerSelect+"WHERE i.id = $1", id)
 
 	return scanIssuer(row.Scan)
 }
@@ -165,17 +175,24 @@ func GetIssuerGuardState(ctx context.Context, id int) (IssuerGuardStateDTO, erro
 SELECT i.id,
        i.status_id,
        COUNT(re.id) FILTER (WHERE re.deleted_at IS NULL)::int AS attached,
-       COUNT(re.id) FILTER (WHERE re.deleted_at IS NULL AND re.active)::int AS published
+       COUNT(re.id) FILTER (WHERE re.deleted_at IS NULL AND re.active)::int AS published,
+       COUNT(re.id) FILTER (
+           WHERE re.deleted_at IS NULL
+             AND re.status_id = 4
+             AND conf.payout_wallet_address IS NULL
+       )::int AS fundraising_without_override
 FROM ass.issuer i
 LEFT JOIN ass.real_estate re
     ON re.issuer_id = i.id
+LEFT JOIN ass.real_estate_shares_config conf
+    ON conf.real_estate_id = re.id
 WHERE i.id = $1
 GROUP BY i.id, i.status_id
 `
 
 	var s IssuerGuardStateDTO
 	err := globals.DB.QueryRowContext(ctx, query, id).Scan(
-		&s.Id, &s.StatusId, &s.AttachedCount, &s.PublishedCount,
+		&s.Id, &s.StatusId, &s.AttachedCount, &s.PublishedCount, &s.FundraisingWithoutOverrideCount,
 	)
 	if err != nil {
 		return IssuerGuardStateDTO{}, err
@@ -187,13 +204,13 @@ GROUP BY i.id, i.status_id
 // CreateIssuer inserts the vehicle and returns its identifier.
 func CreateIssuer(ctx context.Context, in IssuerWriteDTO) (id int, err error) {
 	const query = `
-INSERT INTO ass.issuer (name, legal_form, registration_number, country_code, lei_code, status_id)
-VALUES ($1, $2, $3, $4, $5, $6)
+INSERT INTO ass.issuer (name, legal_form, registration_number, country_code, lei_code, wallet_address, status_id)
+VALUES ($1, $2, $3, $4, $5, $6, $7)
 RETURNING id
 `
 
 	if err := globals.DB.QueryRowContext(ctx, query,
-		in.Name, in.LegalForm, in.RegistrationNumber, in.CountryCode, in.LeiCode, in.StatusId,
+		in.Name, in.LegalForm, in.RegistrationNumber, in.CountryCode, in.LeiCode, in.WalletAddress, in.StatusId,
 	).Scan(&id); err != nil {
 		return 0, fmt.Errorf("insert issuer: %w", err)
 	}
@@ -214,39 +231,100 @@ RETURNING id
 // served by two instances of the API.
 //
 // The condition is skipped when the target status is active, because becoming
-// active is never a withdrawal.
+// active is never a withdrawal. Likewise, clearing wallet_address is refused if
+// an asset in fundraising relies on it without an override.
 //
 // It reports sql.ErrNoRows when nothing was written — the issuer is gone, or the
 // guard declined. The caller re-reads the state to tell the two apart.
 func UpdateIssuer(ctx context.Context, id int, in IssuerWriteDTO) error {
-	const query = `
+	return utils.InTransaction(ctx, func(tx *sql.Tx) error {
+		var currentStatus int
+		if err := tx.QueryRowContext(ctx, `SELECT status_id FROM ass.issuer WHERE id = $1 FOR UPDATE`, id).Scan(&currentStatus); err != nil {
+			return err
+		}
+		if currentStatus == IssuerStatusDissolved {
+			return sql.ErrNoRows
+		}
+
+		// Lock attached non-deleted assets in ascending ID order so concurrent
+		// asset mutations and order placements serialize cleanly under the
+		// ass.issuer -> ass.real_estate lock hierarchy before READ COMMITTED
+		// evaluates the guards on a fresh statement snapshot.
+		rows, err := tx.QueryContext(ctx, `
+			SELECT id
+			FROM ass.real_estate
+			WHERE issuer_id = $1
+			  AND deleted_at IS NULL
+			ORDER BY id ASC
+			FOR UPDATE
+		`, id)
+		if err != nil {
+			return fmt.Errorf("lock issuer assets: %w", err)
+		}
+		for rows.Next() {
+			var assetID int
+			if err := rows.Scan(&assetID); err != nil {
+				_ = rows.Close()
+				return fmt.Errorf("scan locked issuer asset: %w", err)
+			}
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("iterate locked issuer assets: %w", err)
+		}
+		if err := rows.Close(); err != nil {
+			return fmt.Errorf("close locked issuer assets: %w", err)
+		}
+
+		hasWallet := in.WalletAddress != nil && strings.TrimSpace(*in.WalletAddress) != ""
+		var allowed bool
+		const guardQuery = `
+SELECT ($2::smallint = $3::smallint
+        OR NOT EXISTS (
+            SELECT 1
+            FROM ass.real_estate
+            WHERE issuer_id = $1
+              AND deleted_at IS NULL
+              AND active))
+   AND ($4::boolean
+        OR NOT EXISTS (
+            SELECT 1
+            FROM ass.real_estate re
+            LEFT JOIN ass.real_estate_shares_config conf
+                ON conf.real_estate_id = re.id
+            WHERE re.issuer_id = $1
+              AND re.deleted_at IS NULL
+              AND re.status_id = 4
+              AND COALESCE(NULLIF(BTRIM(conf.payout_wallet_address), ''), '') = ''))
+`
+		if err := tx.QueryRowContext(ctx, guardQuery, id, in.StatusId, IssuerStatusActive, hasWallet).Scan(&allowed); err != nil {
+			return fmt.Errorf("evaluate issuer update guard: %w", err)
+		}
+		if !allowed {
+			return sql.ErrNoRows
+		}
+
+		const updateQuery = `
 UPDATE ass.issuer
 SET name = $2,
     legal_form = $3,
     registration_number = $4,
     country_code = $5,
     lei_code = $6,
-    status_id = $7,
+    wallet_address = $7,
+    status_id = $8,
     updated_at = now()
 WHERE id = $1
-  AND ($7::smallint = $8::smallint
-       OR NOT EXISTS (
-           SELECT 1
-           FROM ass.real_estate
-           WHERE issuer_id = $1
-             AND deleted_at IS NULL
-             AND active))
 `
+		res, err := tx.ExecContext(ctx, updateQuery,
+			id, in.Name, in.LegalForm, in.RegistrationNumber, in.CountryCode, in.LeiCode, in.WalletAddress, in.StatusId,
+		)
+		if err != nil {
+			return fmt.Errorf("update issuer: %w", err)
+		}
 
-	res, err := globals.DB.ExecContext(ctx, query,
-		id, in.Name, in.LegalForm, in.RegistrationNumber, in.CountryCode, in.LeiCode, in.StatusId,
-		IssuerStatusActive,
-	)
-	if err != nil {
-		return fmt.Errorf("update issuer: %w", err)
-	}
-
-	return expectOneRow(res)
+		return expectOneRow(res)
+	})
 }
 
 // DissolveIssuer is the deletion of an issuer: the row stays, the status
@@ -256,35 +334,61 @@ WHERE id = $1
 // ON DELETE RESTRICT — a real DELETE could not even run once a single asset
 // referenced it, and would silently erase history if none did.
 //
-// As in UpdateIssuer, the "carries no asset" condition is part of the statement:
-// checking it first would leave a window in which an asset gets attached, and
-// the result would be an offer standing on a liquidated vehicle, unreachable by
-// the API afterwards.
+// As in UpdateIssuer, the issuer row is locked FOR UPDATE before evaluating
+// attached assets on a fresh READ COMMITTED snapshot so concurrent asset
+// creation or reassignment cannot slip between the check and the write.
 //
 // It reports sql.ErrNoRows when nothing was written. That covers three cases —
 // the row is gone, it was already dissolved, or an asset was attached in the
 // meantime — which only the caller can tell apart, and must: the second is a
 // success, not a 404.
 func DissolveIssuer(ctx context.Context, id int) error {
-	const query = `
+	return utils.InTransaction(ctx, func(tx *sql.Tx) error {
+		var currentStatus int
+		if err := tx.QueryRowContext(ctx, `SELECT status_id FROM ass.issuer WHERE id = $1 FOR UPDATE`, id).Scan(&currentStatus); err != nil {
+			return err
+		}
+		if currentStatus == IssuerStatusDissolved {
+			return sql.ErrNoRows
+		}
+
+		rows, err := tx.QueryContext(ctx, `
+			SELECT id
+			FROM ass.real_estate
+			WHERE issuer_id = $1
+			  AND deleted_at IS NULL
+			ORDER BY id ASC
+			FOR UPDATE
+		`, id)
+		if err != nil {
+			return err
+		}
+		hasAttached := rows.Next()
+		if scanErr := rows.Err(); scanErr != nil {
+			_ = rows.Close()
+			return scanErr
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		if hasAttached {
+			return sql.ErrNoRows
+		}
+
+		const query = `
 UPDATE ass.issuer
 SET status_id = $2,
     updated_at = now()
 WHERE id = $1
   AND status_id <> $2
-  AND NOT EXISTS (
-      SELECT 1
-      FROM ass.real_estate
-      WHERE issuer_id = $1
-        AND deleted_at IS NULL)
 `
+		res, err := tx.ExecContext(ctx, query, id, IssuerStatusDissolved)
+		if err != nil {
+			return err
+		}
 
-	res, err := globals.DB.ExecContext(ctx, query, id, IssuerStatusDissolved)
-	if err != nil {
-		return err
-	}
-
-	return expectOneRow(res)
+		return expectOneRow(res)
+	})
 }
 
 func expectOneRow(res sql.Result) error {

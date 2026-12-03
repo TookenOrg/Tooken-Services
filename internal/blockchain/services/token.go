@@ -131,9 +131,17 @@ func (s *Service) CreateTokenWithSalt(ctx context.Context, req server.CreateToke
 		return
 	}
 
-	// 4 - Build the suite parameters (owner & agents = the single platform manager)
+	// 3b - Resolve the optional DvP escrow singleton so new tokens authorize atomic
+	//      escrow settlement directly at factory deployment without an extra transaction.
+	escrowAddr, err := resolveDvPEscrow(ctx)
+	if err != nil {
+		err = fmt.Errorf("resolve DvP escrow: %w", err)
+		return
+	}
+
+	// 4 - Build the suite parameters (owner & agents = the single platform manager + optional DvP escrow)
 	ethFrom := utils.GetEthFrom()
-	tokenDetails := buildTokenDetails(ethFrom, req.TokenName, req.Symbol, req.NbDecimal, sharedIRS, complianceModules, complianceSettings)
+	tokenDetails := buildTokenDetails(ethFrom, escrowAddr, req.TokenName, req.Symbol, req.NbDecimal, sharedIRS, complianceModules, complianceSettings)
 	claimDetails := defineClaimSuiteDetails(claimIssuerAddr)
 
 	// 5 - Deploy the token suite through the shared TREX factory
@@ -176,6 +184,21 @@ func (s *Service) CreateTokenWithSalt(ctx context.Context, req server.CreateToke
 		return
 	}
 
+	// 8b - Re-check DVP_ESCROW after persisting the token row so a concurrent
+	//      DeployDvPEscrow call that finished while the suite was deploying still
+	//      grants TokenAgent on this newly registered token.
+	latestEscrowAddr, err := resolveDvPEscrow(ctx)
+	if err != nil {
+		err = fmt.Errorf("verify DvP escrow after token persistence: %w", err)
+		return
+	}
+	if latestEscrowAddr != (common.Address{}) {
+		if _, err = s.EnsureEscrowAgent(ctx, tokenAddr.Hex()); err != nil {
+			err = fmt.Errorf("ensure DvP escrow agent on new token %s: %w", tokenAddr.Hex(), err)
+			return
+		}
+	}
+
 	// 9 - Build response
 	newToken = server.TokenInfos{
 		Symbol:                req.Symbol,
@@ -211,13 +234,32 @@ func resolveSharedIRS(ctx context.Context) (common.Address, error) {
 	return common.HexToAddress(details.Address), nil
 }
 
+// resolveDvPEscrow returns the DvP escrow contract address persisted as a singleton
+// contract role, or the zero address when the escrow has not been deployed yet.
+func resolveDvPEscrow(ctx context.Context) (common.Address, error) {
+	details, err := database.GetContractRoleByName(ctx, globals.DvPEscrowName)
+	if errors.Is(err, database.ErrContractRoleNotFound) {
+		return common.Address{}, nil
+	}
+	if err != nil {
+		return common.Address{}, err
+	}
+	return common.HexToAddress(details.Address), nil
+}
+
 // buildTokenDetails assembles the ITREXFactoryTokenDetails for a single token.
 // irs is the shared IRS (zero lets the factory deploy a fresh one); ONCHAINID is left
-// zero so the factory creates the token ONCHAINID through the IdFactory.
+// zero so the factory creates the token ONCHAINID through the IdFactory. When escrow
+// is non-zero and distinct from owner, it is registered as an initial TokenAgent so
+// atomic DvP settlement can mint shares without an extra setup transaction.
 //
 // The factory calls settings[i] on modules[i] for every i < len(settings), so the
-// modules that need a setting must come first, in the same order (B1).
-func buildTokenDetails(owner common.Address, name, symbol string, decimals int, irs common.Address, modules []common.Address, settings [][]byte) contracts.ITREXFactoryTokenDetails {
+// modules that need a setting must come first, in the same order.
+func buildTokenDetails(owner, escrow common.Address, name, symbol string, decimals int, irs common.Address, modules []common.Address, settings [][]byte) contracts.ITREXFactoryTokenDetails {
+	tokenAgents := []common.Address{owner}
+	if escrow != (common.Address{}) && escrow != owner {
+		tokenAgents = append(tokenAgents, escrow)
+	}
 	return contracts.ITREXFactoryTokenDetails{
 		Owner:              owner,
 		Name:               name,
@@ -226,7 +268,7 @@ func buildTokenDetails(owner common.Address, name, symbol string, decimals int, 
 		Irs:                irs,
 		ONCHAINID:          common.Address{},
 		IrAgents:           []common.Address{owner},
-		TokenAgents:        []common.Address{owner},
+		TokenAgents:        tokenAgents,
 		ComplianceModules:  modules,
 		ComplianceSettings: settings,
 	}
